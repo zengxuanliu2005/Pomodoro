@@ -31,11 +31,8 @@ struct AssistantPresentation: ViewModifier {
                 get: { sidebar && chat.open },
                 set: { if sidebar { chat.open = $0 } }
             )) {
-                GeometryReader { bounds in
-                    AssistantPanel(chat: chat, sidebar: true, headerHeight: max(40, bounds.safeAreaInsets.top))
-                        .ignoresSafeArea(.container, edges: .top)
-                }
-                .inspectorColumnWidth(min: 310, ideal: 356, max: 490)
+                AssistantPanel(chat: chat, sidebar: true)
+                    .inspectorColumnWidth(min: 310, ideal: 356, max: 490)
             }
             .onAppear { if sidebar && !store.immersive { chat.open = true } }
             .onChange(of: sidebar) { chat.open = !store.immersive }
@@ -72,7 +69,6 @@ struct AssistantPresentation: ViewModifier {
 private struct AssistantPanel: View {
     @ObservedObject var chat: AssistantChat
     let sidebar: Bool
-    var headerHeight: CGFloat = 48
     var drag: AnyGesture<DragGesture.Value>?
     @EnvironmentObject private var store: Store
     @State private var clear = false
@@ -125,7 +121,7 @@ private struct AssistantPanel: View {
             if !sidebar {
                 control("minus", "收起 AI 助手") { chat.open = false }
             }
-        }.padding(.leading, 16).padding(.trailing, 10).frame(height: headerHeight)
+        }.padding(.leading, 16).padding(.trailing, 10).frame(height: sidebar ? 44 : 48)
     }
     private var timeline:some View {
         ScrollViewReader{ proxy in

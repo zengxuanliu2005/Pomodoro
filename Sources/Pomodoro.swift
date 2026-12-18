@@ -165,24 +165,64 @@ struct MainButton: View {
         }.buttonStyle(.plain).disabled(!store.connected)
     }
 }
-struct SmallClock: View {
-    @EnvironmentObject var store:Store
-    var body:some View {
-        let t = store.state.timer
-        HStack(spacing: 6) {
-            VStack(alignment:.leading,spacing:3){
-                Text(t.phase.title+(t.status == "paused" ? " · 已暂停":"")).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).minimumScaleFactor(0.85)
-                TimelineView(.periodic(from:.now,by:1)){ctx in
-                    Text(t.display(ctx.date)).font(.title3.weight(.semibold)).monospacedDigit()
-                        .lineLimit(1).minimumScaleFactor(0.75)
+private struct NavigationRail: View {
+    @Binding var tab: Destination
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ForEach(Array(Destination.allCases.enumerated()), id: \.element) { index, item in
+                Button {
+                    tab = item
+                } label: {
+                    icon(item.icon, name: item.rawValue, selected: tab == item)
                 }
+                .accessibilityLabel(item.rawValue)
+                .accessibilityAddTraits(tab == item ? .isSelected : [])
+                .help("\(item.rawValue)   ⌘\(index + 1)")
             }
-            Spacer(minLength: 0)
-            Button {store.toggle()} label:{
-                Image(systemName:t.active ? "pause.fill":"play.fill")
-                    .foregroundStyle(.white).frame(width:30,height:30).background(t.phase.tint,in:Circle())
-            }.iconLabel(t.toggleText)
+            Spacer(minLength: 12)
+            SettingsLink {
+                icon("gearshape", name: "设置", selected: false)
+            }
+            .accessibilityLabel("设置")
+            .help("设置   ⌘,")
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 10)
+        .frame(width: 60)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func icon(_ symbol: String, name: String, selected: Bool) -> some View {
+        let highlight = hovered == name ? Color.primary.opacity(0.07) : .clear
+        return Image(systemName: symbol)
+            .font(.system(size: 18, weight: selected ? .semibold : .regular))
+            .foregroundStyle(selected ? Color.tomato : .secondary)
+            .frame(width: 40, height: 40)
+            .background(selected ? Color.tomato.opacity(0.12) : highlight, in: .rect(cornerRadius: 10))
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { hovered = name }
+                else if hovered == name { hovered = nil }
+            }
+    }
+}
+
+private struct SmallClock: View {
+    @EnvironmentObject private var store: Store
+    var body: some View {
+        let timer = store.state.timer
+        HStack(spacing: 8) {
+            Text(timer.status == "paused" ? "已暂停" : timer.phase.title).foregroundStyle(.secondary)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(timer.display(context.date)).monospacedDigit()
+            }
+            Button { store.toggle() } label: {
+                Image(systemName: timer.active ? "pause.fill" : "play.fill")
+                    .foregroundStyle(timer.phase.tint)
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }.iconLabel(timer.toggleText)
         }.disabled(!store.connected)
     }
 }
@@ -241,30 +281,17 @@ struct ContentView: View {
     @EnvironmentObject var store:Store
     @EnvironmentObject var focus:FocusManager
     @Binding var tab: Destination
-    @State private var columns = NavigationSplitViewVisibility.all
-    @State private var previousColumns = NavigationSplitViewVisibility.all
+    @State private var showNavigation = true
     @State private var date = Date()
     @Environment(\.openSettings) private var openSettings
     @AppStorage("assistantPreferencesTab") private var assistantPreferencesTab = false
     @AppStorage("assistantSidebar") private var sidebar = false
     var body:some View {
-        NavigationSplitView(columnVisibility:$columns) {
-            VStack(alignment: .leading, spacing: 0) {
-                List(Destination.allCases,selection:$tab){ item in
-                    Label(item.rawValue,systemImage:item.icon)
-                        .font(.body).padding(.vertical, 5).tag(item)
-                }.listStyle(.sidebar)
-                if tab != .home { SmallClock().padding(12) }
+        HStack(spacing: 0) {
+            if showNavigation && !store.immersive {
+                NavigationRail(tab: $tab)
                 Divider()
-                SettingsLink {
-                    Label("设置", systemImage: "gearshape")
-                        .font(.body).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16).frame(height: 44)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).help("设置   ⌘,")
-            }.navigationSplitViewColumnWidth(min: 156, ideal: 156, max: 164)
-        } detail:{
+            }
             VStack(spacing:0) {
                 if !store.connected {
                     HStack {
@@ -297,7 +324,34 @@ struct ContentView: View {
                         .background(Color.black.opacity(0.83),in:Capsule()).padding(.bottom,12).allowsHitTesting(false)
                 }
             }
-            .toolbar{
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button(showNavigation && !store.immersive ? "隐藏边栏" : "显示边栏", systemImage: "sidebar.left") {
+                    if store.immersive {
+                        store.immersive = false
+                        showNavigation = true
+                    } else {
+                        showNavigation.toggle()
+                    }
+                }
+            }
+            ToolbarItem(placement: .principal) {
+                TimelineView(.everyMinute) { context in
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock").accessibilityHidden(true)
+                        Text(context.date.clock).monospacedDigit()
+                    }
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("当前时间 " + context.date.clock)
+                }
+            }
+            if tab != .home {
+                ToolbarItem(placement: .automatic) { SmallClock() }
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button("在浏览器中打开", systemImage: "globe") { store.web() }.help("在浏览器中打开   ⇧⌘B").disabled(!store.connected)
                 Button(store.state.settings.sound ? "关闭到点提示音" : "开启到点提示音",
                        systemImage: store.state.settings.sound ? "speaker.wave.2" : "speaker.slash") {
@@ -315,14 +369,6 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
             assistantPreferencesTab = true
             openSettings()
-        }
-        .onChange(of: store.immersive) { _, active in
-            if active {
-                previousColumns = columns
-                columns = .detailOnly
-            } else {
-                columns = previousColumns
-            }
         }
         .onChange(of:tab){_,_ in store.immersive=false}
         .onExitCommand{
