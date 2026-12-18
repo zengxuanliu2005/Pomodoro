@@ -1,0 +1,20 @@
+# Publish exclusively from this directory after running ./verify-source.sh
+.build/
+.swiftpm/
+*.app/
+*.dSYM/
+*.sqlite*
+*.json
+*.log
+*.env
+.env*
+*.key
+*.pem
+.DS_Store
+data/
+Backups/
+outputs/
+Private/
+*.xcuserstate
+xcuserdata/
+

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f8f6">
+  <title>番茄钟</title>
+  <link rel="icon" type="image/svg+xml" href="/tomato.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/bridge.js" defer></script>
+  <script src="/tree.js" defer></script>
+  <script src="/summary.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/calendar.js" defer></script>
+</head>
+<body data-page="home">
+  <button id="drawer-shade" aria-label="关闭侧栏" tabindex="-1" hidden></button>
+  <aside id="sidebar" aria-label="侧栏">
+    <div class="brand">
+      <img src="/tomato.svg" width="35" height="35" alt="">
+      <span>番茄钟</span>
+      <button class="icon-btn" id="drawer-close" data-icon="close" aria-label="收起导航"></button>
+    </div>
+    <nav class="sections" aria-label="页面导航">
+      <button data-page="home" aria-current="page" title="专注首页" aria-label="专注首页" data-icon="watch"><span>专注首页</span></button>
+      <button data-page="calendar" title="进展日历" aria-label="进展日历" data-icon="calendar"><span>进展日历</span></button>
+      <button data-page="dashboard" title="数据看板" aria-label="数据看板" data-icon="chart"><span>数据看板</span></button>
+    </nav>
+    <div class="sidebar-bottom">
+      <div id="mini-clock" hidden>
+        <button id="mini-home" title="返回专注首页" aria-label="返回专注首页">
+          <span class="mini-phase"></span>
+          <span class="mini-time">25:00</span>
+        </button>
+        <button class="icon-btn" id="mini-toggle" aria-label="开始计时" data-icon="play"></button>
+      </div>
+      <button id="settings" class="settings-btn" title="设置" aria-label="设置" data-icon="gear"><span>设置</span></button>
+    </div>
+  </aside>
+  <header class="top">
+    <div class="toolbar">
+      <div class="page-name">
+        <button class="icon-btn" id="sidebar-toggle" aria-controls="sidebar" aria-expanded="true" aria-label="收起侧栏" data-icon="panel"></button>
+        <h1 id="page-title">专注首页</h1>
+      </div>
+      <nav aria-label="应用选项">
+        <button id="header-timer" title="返回专注首页" aria-label="返回专注首页" hidden data-icon="watch"><span class="mini-time">25:00</span></button>
+        <button id="minimal" class="icon-btn" aria-label="进入专注视图" title="进入专注视图" aria-pressed="false" data-icon="expand"></button>
+        <button id="sound" class="icon-btn" aria-label="关闭提示音" title="关闭提示音" data-icon="volume"></button>
+        <button id="theme" class="icon-btn" aria-label="切换深色模式" title="切换深色模式" data-icon="moon"></button>
+      </nav>
+    </div>
+  </header>
+  <div id="network" role="status" hidden></div>
+  <main id="home" aria-label="专注首页">
+    <section class="clock" aria-label="番茄计时器">
+      <div class="phases" role="group" aria-label="计时阶段">
+        <button data-phase="focus" aria-pressed="true" data-icon="watch">专注</button>
+        <button data-phase="short" aria-pressed="false" data-icon="cup">短休</button>
+        <button data-phase="long" aria-pressed="false" data-icon="chair">长休</button>
+      </div>
+      <div class="dial">
+        <svg class="face" viewBox="0 0 360 360" fill="none" aria-hidden="true">
+          <circle r="163" cx="180" cy="180" stroke="var(--track)" stroke-width="10"/>
+          <circle id="progress" r="163" cx="180" cy="180" stroke="var(--accent)" stroke-width="10"
+            pathLength="1000" stroke-dasharray="1000" stroke-linecap="round" transform="rotate(-90 180 180)"/>
+          <g id="ticks"></g>
+        </svg>
+        <div id="task-on-dial" hidden></div>
+        <time id="time" role="timer" aria-live="off">25:00</time>
+        <div id="round">第 1 / 4 轮</div>
+        <div id="dots" aria-hidden="true"></div>
+      </div>
+      <div class="controls">
+        <button id="reset" class="round-btn" data-icon="reset" aria-label="重置当前计时" title="重置"></button>
+        <button id="toggle" class="primary" data-icon="play">开始专注</button>
+        <button id="skip" class="round-btn" data-icon="skip" aria-label="跳过当前阶段" title="跳过当前阶段"></button>
+      </div>
+      <label class="mode" data-icon="repeat">
+        <select id="mode" aria-label="运行模式">
+          <option value="manual">手动模式</option><option value="semi" selected>半自动模式</option><option value="auto">全自动模式</option>
+        </select>
+        <span data-icon="down"></span>
+      </label>
+    </section>
+
+    <aside class="organizer" aria-label="今日统计和任务">
+      <section class="today" aria-labelledby="summary-title">
+        <div class="row">
+          <h2 id="summary-title">今日概览</h2>
+          <button id="open-calendar" class="date" aria-label="打开进展日历" title="进展日历" data-icon="calendar">
+            <time id="today"></time><span>日历</span><span data-icon="right"></span>
+          </button>
+        </div>
+        <div class="metrics">
+          <div><span class="metric-label" data-icon="clock">专注时长</span>
+            <p id="minutes"><strong>0</strong> 分钟</p></div>
+          <div><span class="metric-label" data-icon="check" title="按勾选日期统计，父任务不重复计数">完成任务</span>
+            <p><strong id="completed-today">0</strong> 项</p></div>
+        </div>
+      </section>
+      <section class="list" aria-label="任务清单">
+        <div class="row">
+          <h2>任务清单 <span id="task-count">0 / 0</span></h2>
+          <div class="list-tools">
+            <select id="filter" aria-label="任务筛选">
+              <option value="all">全部任务</option><option value="today">今日计划</option><option value="archive">已归档</option>
+            </select>
+            <button id="manage" class="icon-btn" aria-label="管理任务" title="管理任务" aria-expanded="false" data-icon="more"></button>
+          </div>
+        </div>
+        <form id="quick-add">
+          <input id="name" placeholder="添加新任务…" aria-label="新任务名称" maxlength="120" autocomplete="off" required>
+          <button id="add" data-icon="plus" title="添加任务" aria-label="添加任务"></button>
+        </form>
+        <div id="empty">
+          <svg class="drawing" viewBox="0 0 202 135" fill="none" aria-hidden="true">
+            <ellipse cx="103" cy="119" rx="83" ry="5" fill="currentColor" opacity=".06"/>
+            <g stroke-linecap="round" stroke-linejoin="round">
+              <path d="M31 84h10m-5-5v10M160 29v12m-6-6h12" stroke="#efb25e" stroke-width="3"/>
+              <path d="m30 39 7 4m3-19 4 8m125 31 7-4" stroke="#ef8977" stroke-width="3"/>
+              <g transform="rotate(-9 89 69)">
+                <rect x="55" y="18" width="78" height="99" rx="10" fill="#d1cfca" stroke="#afaead" stroke-width="2"/>
+                <rect x="52" y="14" width="78" height="99" rx="10" fill="#fffefa" stroke="#a8a8a3" stroke-width="2.3"/>
+                <path d="M53 35h76" stroke="#dcdbd5" stroke-width="2"/>
+                <path d="M65 9v13m17-13v13M99 9v13m17-13v13" stroke="#959692" stroke-width="5"/>
+                <path d="M64 9v11m17-11v11M98 9v11m17-11v11" stroke="#e7e7e5" stroke-width="1.5"/>
+                <path d="M88 50h28M88 71h28M88 92h19" stroke="#d4d3cf" stroke-width="4"/>
+                <g stroke-width="2.4" stroke="#cdcac4">
+                  <rect x="64" y="44" width="12" height="12" rx="3"/>
+                  <rect x="64" y="65" width="12" height="12" rx="3"/>
+                  <rect x="64" y="86" width="12" height="12" rx="3"/>
+                </g>
+                <path d="m64 48 5 5 11-12m-16 28 5 5 11-12" stroke="#56956a" stroke-width="3"/>
+              </g>
+              <g transform="rotate(29 149 66)" stroke-width="1.7" stroke="#b08751">
+                <rect x="143" y="14" width="11" height="71" rx="3" fill="#ffd480"/>
+                <path d="M143 27h11m-6 0v56" stroke="#e1a748"/>
+                <rect x="143" y="14" width="11" height="10" rx="3" fill="#ff9982"/>
+                <path d="M143 24h11v5h-11Z" fill="#e9e6df"/>
+              </g>
+              <path d="M137 78c-13-5-26 1-26 17 0 17 14 24 29 24 17 0 29-10 29-26 0-14-14-22-26-16Z" fill="#ff6653" stroke="#d54d3a" stroke-width="2.3"/>
+              <path d="M117 106c18 18 51 2 48-19 7 17-7 31-24 31-13 0-20-4-24-12Z" fill="#e74b38"/>
+              <path d="M119 92q1-6 7-8" stroke="#ffb5a5" stroke-width="4"/>
+              <path d="m138 76-12-6q2 6 6 8l-9 3q7 2 13 0l-2 7q6-2 8-8 3 3 12 2l-7-5 8-5-12 2 1-8-5 1Z" fill="#6ba362" stroke="#437647" stroke-width="1.8"/>
+            </g>
+          </svg>
+          <h3>还没有任务</h3>
+          <p>添加一个任务，或直接开始专注</p>
+        </div>
+        <ul id="tasks" aria-label="任务列表"></ul>
+      </section>
+    </aside>
+  </main>
+  <div id="menu" class="menu" hidden></div>
+
+  <dialog id="preferences" aria-labelledby="preferences-title">
+    <form id="preferences-form">
+      <div class="row"><h2 id="preferences-title">番茄钟设置</h2>
+        <button class="icon-btn close" type="button" aria-label="关闭设置" data-icon="close"></button></div>
+      <fieldset>
+        <legend>计时时长（分钟）</legend>
+        <div class="durations">
+          <label>专注<input type="number" name="focus" aria-label="专注时长（分钟）" min="1" max="180" required></label>
+          <label>短休<input type="number" name="short" aria-label="短休时长（分钟）" min="1" max="180" required></label>
+          <label>长休<input type="number" name="long" aria-label="长休时长（分钟）" min="1" max="180" required></label>
+        </div>
+      </fieldset>
+      <label class="row field">每个大循环的专注轮数<input type="number" name="rounds" min="1" max="20" required></label>
+      <p class="hint" id="cycle-info"></p>
+      <p class="hint" id="next-cycle" hidden></p>
+      <label class="row field">运行模式<select name="mode">
+        <option value="manual">手动模式</option><option value="semi">半自动模式</option><option value="auto">全自动模式</option>
+      </select></label>
+      <p class="hint" id="mode-info"></p>
+      <label class="row field">到点提示音<input name="sound" type="checkbox" role="switch"></label>
+      <p class="hint" id="backup-info"></p>
+      <div id="apply-block" hidden>
+        <label class="checkbox"><input name="applyNow" type="checkbox">用新时长重新开始当前阶段</label>
+        <p class="hint">默认从下一段开始使用新时长，保留当前进度。</p>
+      </div>
+      <div class="form-actions">
+        <button type="button" id="exit" class="link" data-icon="power">退出网页版</button>
+        <button type="submit" class="primary">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editor" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <div class="row"><h2 id="edit-title">编辑任务</h2>
+        <button class="icon-btn close" type="button" aria-label="关闭编辑" data-icon="close"></button></div>
+      <label class="block">任务名称<input name="title" maxlength="120" required autocomplete="off"></label>
+      <label class="row field">预计番茄数<input name="target" type="number" min="0" max="999" required></label>
+      <p class="hint">填 0 时自动汇总下级目标，没有下级时不设目标。</p>
+      <div class="form-actions"><button type="button" class="link close">取消</button>
+        <button class="primary">保存任务</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="batch" aria-labelledby="batch-title">
+    <form id="batch-form">
+      <div class="row"><h2 id="batch-title">批量添加任务</h2>
+        <button class="icon-btn close" type="button" aria-label="关闭批量添加" data-icon="close"></button></div>
+      <p class="hint task-path" id="batch-parent" hidden></p>
+      <label class="block"><span id="batch-label">每行一个任务</span><textarea name="names" rows="5" required></textarea></label>
+      <div class="form-actions"><button type="button" class="link close">取消</button>
+        <button class="primary" id="batch-add">添加全部任务</button></div>
+    </form>
+  </dialog>
+  <dialog id="move-dialog" aria-labelledby="move-title">
+    <form id="move-form">
+      <div class="row"><h2 id="move-title">移动任务</h2>
+        <button class="icon-btn close" type="button" aria-label="关闭移动任务" data-icon="close"></button></div>
+      <p class="hint task-path" id="move-name"></p>
+      <label class="block">移至上级任务<select name="parent"></select></label>
+      <p class="hint">下级目标会一起移动，已有番茄和历史记录会保留。</p>
+      <div class="form-actions"><button type="button" class="link close">取消</button>
+        <button class="primary">确认移动</button></div>
+    </form>
+  </dialog>
+  <section id="calendar" role="main" aria-labelledby="page-title" hidden>
+    <div class="calendar-body">
+      <section class="month-grid">
+        <div class="row month-nav">
+          <button id="prev-month" class="icon-btn" aria-label="上个月" data-icon="left"></button>
+          <h3 id="month-label"></h3>
+          <button id="next-month" class="icon-btn" aria-label="下个月" data-icon="right"></button>
+          <button id="back-today" class="link">今天</button>
+          <div class="views" role="group" aria-label="统计周期" hidden>
+            <button data-view="week" aria-pressed="false">周报</button>
+            <button data-view="month" aria-pressed="false">月报</button>
+          </div>
+        </div>
+        <div id="month-view">
+          <div class="week" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+          <div id="days" aria-label="选择日期"></div>
+          <div class="key"><span class="goal">完成任务</span><span class="event">事件</span><span class="work">专注</span><span class="memo">备注</span></div>
+        </div>
+        <div id="report" hidden></div>
+      </section>
+      <section class="journal">
+        <div class="row"><h3 id="day-title"></h3><button class="link" id="add-event" data-icon="plus">记事件</button></div>
+        <div id="day-summary"></div>
+        <div id="day-items"></div>
+        <form id="note-form">
+          <label class="block">当日备注<textarea name="note" rows="2" maxlength="2000" placeholder="今天进展如何？"></textarea></label>
+          <div class="row"><span class="hint" id="note-status" role="status"></span><button class="primary">保存备注</button></div>
+        </form>
+      </section>
+    </div>
+  </section>
+  <dialog id="event-dialog" aria-labelledby="event-title">
+    <form id="event-form">
+      <div class="row"><h2 id="event-title">记录事件</h2><button class="icon-btn close" type="button" aria-label="关闭事件" data-icon="close"></button></div>
+      <p id="event-date" class="hint"></p>
+      <label class="block">事件标题<input name="title" required maxlength="100" autocomplete="off" placeholder="如，组会汇报"></label>
+      <label class="row field">时间（可选）<input type="time" name="time"></label>
+      <label class="block">详情（可选）<textarea name="detail" rows="4" maxlength="2000"></textarea></label>
+      <div class="form-actions"><button type="button" class="link close">取消</button><button class="primary">保存事件</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2><p id="confirm-info"></p>
+      <div class="form-actions"><button value="cancel" class="link" autofocus>取消</button>
+        <button value="ok" class="primary" id="confirm-ok">确定</button></div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden><span></span><button id="undo" hidden>撤销</button></div>
+</body>
+</html>

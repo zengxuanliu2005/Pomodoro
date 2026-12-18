@@ -1,0 +1,125 @@
+import Foundation
+
+enum InputSource {case native, web}
+struct Outdated:LocalizedError {
+    let state:Snapshot
+    var errorDescription:String? {"内容刚刚更新，请检查后重试。"}
+}
+
+extension Snapshot {
+    func browserData()throws->Data {
+        var copy=self
+        copy.assistantReceipt=nil
+        copy.playAlert=false
+        return try JSONEncoder().encode(copy)
+    }
+}
+
+/// Single serialization point for the clock, both interfaces and AI transactions.
+/// No suspension between a revision check, a durable commit and its notification.
+actor Engine {
+    private let database:Database
+    private var doc:Document
+    private var undo:(token:String,revision:Int,before:Document)?
+    private var closed=false
+    nonisolated let updates:AsyncStream<Snapshot>
+    private let output:AsyncStream<Snapshot>.Continuation
+    init(_ database:Database)throws {
+        self.database=database
+        if let saved=try database.read(){doc=saved}
+        else {
+            let empty=Document()
+            try database.commit(empty,initial:true)
+            doc=empty
+        }
+        (updates,output)=AsyncStream.makeStream(of:Snapshot.self)
+    }
+    func shutdown(){closed=true;output.finish()}
+    func current(_ now:Double=Date.milliseconds)->Snapshot {
+        var s=doc.state
+        s.canUndo = !doc.trash.isEmpty
+        s.now=now
+        (s.backupDate,s.backupError)=database.backupStatus
+        return s
+    }
+    func open(at now:Double=Date.milliseconds)throws->Snapshot {
+        database.backupIfDue(now:Date(ms:now))
+        try advance(now,connected:false)
+        return current(now)
+    }
+    @discardableResult
+    private func commit(_ next:Document,now:Double,ended:Phase?=nil)throws->Snapshot {
+        var changed=next
+        changed.state.revision=doc.state.revision+1
+        try database.commit(changed)
+        doc=changed;undo=nil
+        var result=current(now)
+        result.ended=ended
+        result.playAlert=ended != nil
+        output.yield(result)
+        return result
+    }
+    private func advance(_ now:Double,connected:Bool=true)throws {
+        try require(!closed,"番茄钟正在退出。")
+        var next=doc
+        if let phase=next.settle(now,connected:connected) {
+            try commit(next,now:now,ended:phase)
+        }
+    }
+    func tick(at now:Double=Date.milliseconds)throws->Snapshot {
+        try advance(now)
+        let old=database.backupStatus
+        database.backupIfDue(now:Date(ms:now))
+        let result=current(now)
+        if old != database.backupStatus {output.yield(result)}
+        return result
+    }
+    func execute(_ bytes:Data,from origin:InputSource,at now:Double=Date.milliseconds)throws->Snapshot {
+        try advance(now)
+        guard bytes.count<=128*1024,let a=try? JSONSerialization.jsonObject(with:bytes) as? Fields,
+              let type=a["type"] as? String else {throw LocalFailure("操作内容无效或过长。")}
+        guard try integer(a["revision"],0...Int.max)==doc.state.revision else{throw Outdated(state:current(now))}
+        var next=doc
+        if type=="assistantApply" || type=="assistantUndo" {
+            guard origin == .native,let token=a["token"] as? String,UUID(uuidString:token) != nil else {
+                throw LocalFailure("助手操作仅限原生应用。")
+            }
+            if type=="assistantUndo" {
+                guard let last=undo,last.token==token,last.revision==doc.state.revision else {
+                    throw LocalFailure("已有新进度或应用已经重启，不能撤销这批操作。")
+                }
+                let t=last.before.state.timer
+                try require(!t.active || (t.deadline ?? 0)>now,"原计时已到点，不能撤销。")
+                return try commit(last.before,now:now)
+            }
+            let receipt=try next.applyPlan(a,now:now)
+            let settings=(a["plan"] as? Fields)?["settings"] as? Fields ?? [:]
+            if receipt.changes.isEmpty && settings.isEmpty {
+                var result=current(now)
+                result.assistantReceipt=receipt
+                return result
+            }
+            let previous=doc
+            var result=try commit(next,now:now)
+            undo=(token,result.revision,previous)
+            result.assistantReceipt=receipt
+            return result
+        }
+        try next.apply(type,a,at:now)
+        return try commit(next,now:now)
+    }
+    func webRequest(_ data:Data?) -> (Int,Data) {
+        struct Failure:Encodable {let error:String;let state:Snapshot?}
+        do {
+            let result:Snapshot
+            if let data {result=try execute(data,from:.web)}
+            else {result=try tick()}
+            return (200,try result.browserData())
+        } catch {
+            let stale=error as? Outdated
+            let message=stale?.errorDescription ?? (error as? LocalFailure)?.errorDescription ?? "无法保存此次操作。"
+            let failure=Failure(error:message,state:stale?.state)
+            return (stale==nil ? 400:409,(try? JSONEncoder().encode(failure)) ?? Data())
+        }
+    }
+}
