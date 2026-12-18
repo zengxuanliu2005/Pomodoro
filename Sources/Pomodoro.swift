@@ -40,6 +40,10 @@ struct PomodoroApp: App {
                     }.keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
                 }
                 Divider()
+                Button(model.immersive ? "退出专注视图" : "进入专注视图") {
+                    openWindow(id: "home")
+                    model.immersive.toggle()
+                }.disabled(tab != .home)
                 Button("显示或收起 AI 助手") {
                     openWindow(id: "home")
                     model.immersive = false
@@ -236,6 +240,7 @@ struct ContentView: View {
     @EnvironmentObject var focus:FocusManager
     @Binding var tab: Destination
     @State private var columns = NavigationSplitViewVisibility.all
+    @State private var previousColumns = NavigationSplitViewVisibility.all
     @State private var date = Date()
     @Environment(\.openSettings) private var openSettings
     @AppStorage("assistantPreferencesTab") private var assistantPreferencesTab = false
@@ -288,10 +293,6 @@ struct ContentView: View {
                 }
             }
             .toolbar{
-                if tab == .home {
-                    Button(store.immersive ? "退出专注视图" : "专注视图", systemImage: store.immersive ? "rectangle.split.2x1" : "scope") { store.immersive.toggle() }
-                        .help(store.immersive ? "退出专注视图" : "专注视图")
-                }
                 Button("在浏览器中打开", systemImage: "globe") { store.web() }.help("在浏览器中打开   ⇧⌘B").disabled(!store.connected)
                 Button(store.state.settings.sound ? "关闭到点提示音" : "开启到点提示音",
                        systemImage: store.state.settings.sound ? "speaker.wave.2" : "speaker.slash") {
@@ -310,7 +311,14 @@ struct ContentView: View {
             assistantPreferencesTab = true
             openSettings()
         }
-        .onChange(of:store.immersive){_,v in columns = v ? .detailOnly:.all}
+        .onChange(of: store.immersive) { _, active in
+            if active {
+                previousColumns = columns
+                columns = .detailOnly
+            } else {
+                columns = previousColumns
+            }
+        }
         .onChange(of:tab){_,_ in store.immersive=false}
         .onExitCommand{
             if store.assistant.open {store.assistant.open=false}
