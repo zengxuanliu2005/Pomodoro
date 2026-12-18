@@ -171,20 +171,20 @@ private struct NavigationRail: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            ForEach(Array(Destination.allCases.enumerated()), id: \.element) { index, item in
+            ForEach(Destination.allCases) { item in
                 Button {
                     tab = item
                 } label: {
                     icon(item.icon, selected: tab == item)
                 }
-                .modifier(NavigationHint(name: item.rawValue, shortcut: "⌘\(index + 1)", hovered: $hovered))
+                .modifier(NavigationHint(name: item.rawValue, hovered: $hovered))
                 .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
             Spacer(minLength: 12)
             SettingsLink {
                 icon("gearshape", selected: false)
             }
-            .modifier(NavigationHint(name: "设置", shortcut: "⌘,", hovered: $hovered))
+            .modifier(NavigationHint(name: "设置", hovered: $hovered))
         }
         .buttonStyle(.plain)
         .padding(.vertical, 10)
@@ -204,13 +204,11 @@ private struct NavigationRail: View {
 
 private struct NavigationHint: ViewModifier {
     let name: String
-    let shortcut: String
     @Binding var hovered: String?
 
     func body(content: Content) -> some View {
         content
             .accessibilityLabel(name)
-            .accessibilityHint("快捷键 \(shortcut)")
             .contentShape(Rectangle())
             .onHover { inside in
                 if inside { hovered = name }
@@ -219,19 +217,16 @@ private struct NavigationHint: ViewModifier {
             .background(hovered == name ? Color.primary.opacity(0.06) : .clear, in: .rect(cornerRadius: 10))
             .overlay(alignment: .leading) {
                 if hovered == name {
-                    HStack(spacing: 10) {
-                        Text(name).fontWeight(.medium)
-                        Text(shortcut).foregroundStyle(.secondary)
-                    }
-                    .font(.callout)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Color.paper, in: .rect(cornerRadius: 7))
-                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.rule) }
-                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
-                    .fixedSize()
-                    .offset(x: 54)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                    Text(name)
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Color.paper, in: .rect(cornerRadius: 7))
+                        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.rule) }
+                        .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                        .fixedSize()
+                        .offset(x: 54)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .onDisappear { if hovered == name { hovered = nil } }
