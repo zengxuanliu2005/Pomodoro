@@ -18,17 +18,17 @@ struct HomeView: View {
             let available = min(geo.size.width - (narrow ? 32:60),1080)
             let width = store.immersive ? min(500,available) : available * 0.46
             let diameter = min(width - 18, min(386,max(235,geo.size.height-275)))
-            let h = min(geo.size.height-36,diameter+230)
-            HStack(spacing:narrow ? 12:28) {
+            let h = min(geo.size.height - 48, 680)
+            HStack(spacing:narrow ? 16:28) {
                 VStack(spacing:0) {
                     phasePicker
                     Spacer(minLength:8)
                     Dial().frame(width:diameter,height:diameter)
                     Spacer(minLength:10)
-                    controls
+                    controls(compact: width < 300)
                     modePicker
                     sceneSelector
-                }.frame(width:width,height:h)
+                }.frame(width: width, height: min(h, diameter + 268))
                 if !store.immersive {
                     VStack(spacing:18) {
                         DailyHeader(calendar:calendar)
@@ -66,10 +66,10 @@ struct HomeView: View {
             }
         }.padding(4).frame(maxWidth:325).background(Color.primary.opacity(0.055),in:Capsule())
     }
-    var controls:some View {
-        HStack(spacing:16){
+    private func controls(compact: Bool) -> some View {
+        HStack(spacing:compact ? 12 : 16){
             RoundControl(symbol:"arrow.counterclockwise",title:"重置"){change("reset","重置计时")}
-            MainButton().keyboardShortcut(.space,modifiers:[])
+            MainButton(compact: compact).keyboardShortcut(.space,modifiers:[])
             RoundControl(symbol:"forward.end",title:"跳过"){change("skip","跳过当前阶段")}
         }
     }
@@ -84,7 +84,7 @@ struct HomeView: View {
         } label:{
             HStack(spacing:7){Image(systemName:"repeat");Text(store.state.settings.mode.label);Image(systemName:"chevron.down").font(.caption)}
                 .foregroundStyle(.secondary)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.top,16)
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary).fixedSize().padding(.top,16)
           .help(store.state.settings.mode.explanation)
     }
     var sceneSelector:some View {
@@ -92,10 +92,10 @@ struct HomeView: View {
         return Button {manage=true} label:{
             HStack(spacing:5){
                 Image(systemName:"moon.stars")
-                Text("专注环境  " + (scene?.name ?? "未启用")).lineLimit(1)
+                Text(scene?.name ?? "选择场景").lineLimit(1)
                 Image(systemName:"chevron.right").font(.system(size:9))
-            }.font(.caption).foregroundStyle(.secondary).frame(height:24)
-        }.buttonStyle(.plain).padding(.top,3)
+            }.font(.callout).foregroundStyle(.secondary).frame(height:24)
+        }.buttonStyle(.plain).padding(.top,3).help("选择专注场景")
     }
 }
 

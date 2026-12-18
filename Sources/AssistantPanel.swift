@@ -111,7 +111,7 @@ private struct AssistantPanel: View {
         HStack(spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: "sparkles").foregroundStyle(Color.tomato).accessibilityHidden(true)
-                Text("AI 助手").font(.headline)
+                Text("AI 助手").font(sidebar ? .title3.bold() : .headline)
                 #if PREVIEW
                 Text("预览").foregroundStyle(.secondary)
                 #endif

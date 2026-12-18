@@ -169,14 +169,16 @@ struct SmallClock: View {
     @EnvironmentObject var store:Store
     var body:some View {
         let t = store.state.timer
-        HStack {
+        HStack(spacing: 6) {
             VStack(alignment:.leading,spacing:3){
                 Text(t.phase.title+(t.status == "paused" ? " · 已暂停":"")).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.85)
                 TimelineView(.periodic(from:.now,by:1)){ctx in
-                    Text(t.display(ctx.date)).font(.title2.weight(.semibold)).monospacedDigit()
+                    Text(t.display(ctx.date)).font(.title3.weight(.semibold)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.75)
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
             Button {store.toggle()} label:{
                 Image(systemName:t.active ? "pause.fill":"play.fill")
                     .foregroundStyle(.white).frame(width:30,height:30).background(t.phase.tint,in:Circle())
@@ -247,14 +249,21 @@ struct ContentView: View {
     @AppStorage("assistantSidebar") private var sidebar = false
     var body:some View {
         NavigationSplitView(columnVisibility:$columns) {
-            VStack(alignment:.leading,spacing:12) {
+            VStack(alignment: .leading, spacing: 0) {
                 List(Destination.allCases,selection:$tab){ item in
                     Label(item.rawValue,systemImage:item.icon)
-                        .font(.system(size:14,weight:.medium)).padding(.vertical,6).tag(item)
+                        .font(.body).padding(.vertical, 5).tag(item)
                 }.listStyle(.sidebar)
-                Spacer(minLength:0)
-                if tab != .home {SmallClock().padding(.horizontal,20)}
-            }.navigationSplitViewColumnWidth(min:166,ideal:188,max:220)
+                if tab != .home { SmallClock().padding(12) }
+                Divider()
+                SettingsLink {
+                    Label("设置", systemImage: "gearshape")
+                        .font(.body).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).frame(height: 44)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).help("设置   ⌘,")
+            }.navigationSplitViewColumnWidth(min: 124, ideal: 136, max: 144)
         } detail:{
             VStack(spacing:0) {
                 if !store.connected {
