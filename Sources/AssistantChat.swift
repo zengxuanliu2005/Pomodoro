@@ -334,7 +334,7 @@ import PlanTransport
             #endif
             try Task.checkCancellation()
             if answer.calls.isEmpty {
-                messages.append(ChatTurn(user:false,text:answer.text))
+                messages.append(ChatTurn(user:false,text:context.checkedAnswer(answer.text, request:text)))
                 return
             }
             for read in answer.calls where read.name=="read_pomodoro" {

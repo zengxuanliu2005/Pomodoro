@@ -104,6 +104,7 @@ struct AssistantContext {
     let tree: TaskTree
     var titleColumn = [String: Set<String>]()
     private let available: [Todo]
+    private let children: [String:[Todo]]
     private let keys: [String:String]
     private(set) var aliases: [String:String]
     private let planned: Set<String>
@@ -120,6 +121,9 @@ struct AssistantContext {
         let active = state.tasks.filter { !$0.stored }
         tree = TaskTree(state.tasks)
         available = active
+        // Count the full active tree, even if this response is filtered or paged.
+        let byParent = Dictionary(grouping: active) { $0.parentId ?? "" }
+        children = byParent
         let alias = Dictionary(uniqueKeysWithValues: active.enumerated().map { ($1.id, "t\($0+1)") })
         keys = alias
         let today = state.day(now)
@@ -134,7 +138,7 @@ struct AssistantContext {
             if seen.insert(id).inserted, let task = index.tasks[id], !task.stored { tasks.append(task) }
         }
         aliases = Dictionary(uniqueKeysWithValues: tasks.map { (alias[$0.id]!, $0.id) })
-        let records = tasks.map { Self.record($0, keys: alias, planned: daily) }
+        let records = tasks.map { Self.record($0, keys: alias, planned: daily, children: byParent) }
         let s=state.settings
         var value:[String:Any]=[
             "date":date,"time":now.clock,"phase":state.timer.phase.rawValue,"status":state.timer.status,
@@ -149,9 +153,10 @@ struct AssistantContext {
         json=String(decoding:try JSONSerialization.data(withJSONObject:value,options:.sortedKeys),as:UTF8.self)
     }
 
-    private static func record(_ task: Todo, keys: [String:String], planned: Set<String>) -> Fields {
+    private static func record(_ task: Todo, keys: [String:String], planned: Set<String>, children: [String:[Todo]]) -> Fields {
         var row: Fields = ["id":keys[task.id]!, "name":task.name, "target":task.target,
                            "pomos":task.pomos, "done":task.done, "today":planned.contains(task.id)]
+        row["childCount"] = children[task.id]?.count ?? 0
         if let id = task.parentId, let key = keys[id] { row["parent"] = key }
         return row
     }
@@ -162,25 +167,125 @@ struct AssistantContext {
         return key
     }
 
+    private static func chapterNumber(_ query: String) -> String? {
+        guard ChapterText.mentions(#"^第[零〇一二两三四五六七八九十百\d]+章$"#, in:query) else { return nil }
+        return ChapterText.chapter(query)
+    }
+
+    private static func belongs(_ task: Todo, to chapter: String) -> Bool {
+        if let heading = ChapterText.chapter(task.name) { return heading == chapter }
+        return ChapterText.section(task.name)?.hasPrefix(chapter + ".") == true
+    }
+
     mutating func read(_ fields: Fields) throws -> String {
         if fields.isEmpty { return json }
-        try require(Set(fields.keys).isSubset(of: ["query","offset"]))
-        let query = (fields["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        try require(Set(fields.keys).isSubset(of: ["query","offset","parent"]))
+        guard let raw = (fields["query"] ?? "") as? String else { throw LocalFailure("查询词应为文字。") }
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         try require(query.count <= 120)
         let offset = try integer(fields["offset"] ?? 0, 0...Int.max)
-        let matches = query.isEmpty ? available : available.filter { $0.name.localizedCaseInsensitiveContains(query) }
-        let page = matches.dropFirst(min(offset,matches.count)).prefix(100)
+        let scope: [Todo]
+        if let input = fields["parent"] {
+            guard let parent = input as? String, let id = aliases[parent] else {
+                throw LocalFailure("请使用本次读取的上级任务编号。")
+            }
+            scope = children[id] ?? []
+        } else {
+            scope = available
+        }
+        let matches: [Todo]
+        if let chapter = Self.chapterNumber(query) {
+            matches = scope.filter { Self.belongs($0, to:chapter) }
+        } else if ChapterText.section(query) == query {
+            matches = scope.filter { task in
+                guard let section = ChapterText.section(task.name) else { return false }
+                return section == query || section.hasPrefix(query + ".")
+            }
+        } else {
+            matches = query.isEmpty ? scope : scope.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        }
+        let start = min(offset, matches.count)
         var rows = [Fields]()
-        for task in page {
+        for task in matches.dropFirst(start).prefix(100) {
             aliases[keys[task.id]!] = task.id
-            var row = Self.record(task, keys: keys, planned: planned)
-            row["path"] = String(tree.label(task.id).suffix(400))
+            var row = Self.record(task, keys:keys, planned:planned, children:children)
+            let path = tree.path(task.id).reversed().compactMap { id in
+                keys[id] == nil ? nil : tree.tasks[id]?.name
+            }
+            row["path"] = String(path.joined(separator:" › ").suffix(400))
+            if let items = children[task.id] {
+                row["childSample"] = items.prefix(8).map(\.name)
+            }
             rows.append(row)
         }
-        let result: Fields = ["tasks":rows,"total":matches.count,"nextOffset":min(offset,matches.count)+rows.count]
+        let end = start + rows.count
+        let result: Fields = ["tasks":rows, "total":matches.count, "nextOffset":end,
+                              "hasMore":end < matches.count, "fullList":fields["parent"] == nil && query.isEmpty && start == 0 && end == available.count]
         return String(decoding: try JSONSerialization.data(withJSONObject:result), as:UTF8.self)
     }
 
+    private static func chapters(in text: String) -> Set<String> {
+        Set(text.matches(of: #/第[零〇一二两三四五六七八九十百0-9]+章/#).compactMap {
+            ChapterText.chapter(String($0.output))
+        })
+    }
+
+    private static func deniesChildren(_ text: String) -> Bool {
+        let normalized = text.filter { !$0.isWhitespace && $0 != "*" }
+        return ChapterText.mentions(#"(?:没有|并无|未找到|没查到|不存在|无|不含|不包含|(?<![0-9])0个|零个)(?:任何|直接|下级|可见|未归档的|的|一个|这章的){0,3}(?:子任务|子项|下级任务|小节|子节点|子目标|子章节)"#, in:normalized)
+    }
+
+    // Use the same snapshot as the tool response. A true zero in a comparison
+    // belongs to its own parent and must not invalidate another parent's count.
+    func checkedAnswer(_ text: String, request: String) -> String {
+        let chapters = Self.chapters(in:request)
+        let chapter = chapters.count == 1 ? chapters.first : nil
+        let wrongChapter = chapter != nil && !Self.chapters(in:text).isSubset(of:chapters)
+            && ChapterText.mentions("课程|小节|子任务|比较|对比|不同|差异", in:request)
+        guard wrongChapter || Self.deniesChildren(text) else { return text }
+
+        let named = available.filter { request.contains($0.name) }
+        let candidates: [Todo]
+        if !named.isEmpty {
+            candidates = named
+        } else if let chapter {
+            candidates = available.filter { parent in
+                children[parent.id]?.contains { Self.belongs($0, to:chapter) } == true
+            }
+        } else {
+            let roots = children[""] ?? []
+            let mentioned = roots.filter { text.contains($0.name) }
+            candidates = mentioned.isEmpty && request.contains("课程") ? roots.filter { $0.name.contains("课程") } : mentioned
+        }
+        let groups = candidates.map { parent -> (Todo,[Todo]) in
+            let items = children[parent.id] ?? []
+            guard let chapter, ChapterText.chapter(parent.name) != chapter else { return (parent,items) }
+            return (parent,items.filter { Self.belongs($0, to:chapter) })
+        }
+        guard groups.contains(where: { !$0.1.isEmpty }) else { return text }
+        if !wrongChapter {
+            let contradictory = text.components(separatedBy:.newlines).contains { line in
+                guard Self.deniesChildren(line) else { return false }
+                let subjects = groups.filter { line.contains($0.0.name) }
+                return subjects.isEmpty || subjects.contains { !$0.1.isEmpty }
+            }
+            guard contradictory else { return text }
+        }
+        var summary = groups.prefix(10).map { parent, items in
+            let sample = items.prefix(8).map { item in
+                item.name + (item.done ? "（已完成）" : "（未完成）")
+            }.joined(separator:"、")
+            let suffix = items.count > 8 ? " 等" : ""
+            let scope = chapter.map { " · 第\($0)章" } ?? ""
+            return "\(parent.name)\(scope)有 \(items.count) 个未归档的直接子任务" + (sample.isEmpty ? "。" : "：\(sample)\(suffix)。")
+        }.joined(separator:"\n")
+        if groups.count == 2, groups[0].1.elementsEqual(groups[1].1, by: { lhs, rhs in
+            lhs.name == rhs.name && lhs.target == rhs.target && lhs.pomos == rhs.pomos && lhs.done == rhs.done
+        }) {
+            summary += "\n两组子任务的名称、预计数、已用番茄数和完成状态一致。"
+        }
+        return summary
+    }
 }
 
 enum AssistantIntent {
@@ -327,6 +432,7 @@ enum DeepSeek {
     例如复习某章并设置节奏，apply_plan 参数形如 {"settings":{"focus":40,"short":10,"long":20},"actions":[{"op":"add","id":"n1","name":"第三章","today":true},{"op":"add","id":"n2","parent":"n1","name":"3.1 概念","target":1},{"op":"add","id":"n3","parent":"n1","name":"3.2 练习","target":2}]}。
     settings 只填明确要求的字段，focus 专注，short 小休息，long 大休息，rounds 每组轮数，mode 手动 manual、自动休息手动专注 semi、全自动 auto。未提到轮数和模式时不能补填。每组最后一次专注后直接长休。仅明确要求重设本轮时才用 applyNow=true。只有用户明确要启动或暂停才设置 timer。
     修改已有任务前调用 read_pomodoro 获取当前范围。id 仅使用最新上下文中的 t 编号，新建使用 n1、n2 等唯一编号，按先父后子顺序。currentTask 是实际计时归属，selected 是下一轮选择。fullList 为 false 时用 query 检索缺失任务，必要时传 offset 翻页，编号在本轮内稳定。遇到重名且无法分辨时先问用户。不能凭空猜测 id。删除、归档或完成父任务会作用于整组，仅在明确要求时使用。
+    回答任务层级、章节比较时先读取当前清单。childCount 是所有未归档直接子任务的总数（含折叠和已完成），与本页命中行数无关。childSample 只是部分名称，读完整直接子项传 parent 为上级的 t 编号，hasMore 为真时按 nextOffset 翻页。只命中父任务或关键词没有结果不能推断没有子任务。“第N章”可以由 N.1、N.2 等节号表示，无需存在同名父任务。比较课程时按路径分组，给出各自的相关小节数量并据实说明差异。不要输出内部 t 编号。
     用户确认上一轮提出的修改时，结合对应消息里的截图核对当前任务，一次提交全部有差异的项。明确区分从截图读出的内容与已有任务的值。只要求描述时只回答，字段相同时无需提交编辑。
     只读请求只允许读取。写入前由应用核对范围并展示待确认内容。不得将建议描述为已执行。
     编辑已有任务时单独提交 edit 批次，最多100项。页码只传 page，改名传 name，明确要求预计数才传 target。不得夹带其他操作。目录有疑问或重名时先澄清。禁止在未收到应用回执时宣称已执行。
@@ -368,7 +474,8 @@ enum DeepSeek {
             return ["type":"function","function":["name":name,"description":description,"parameters":parameters] as [String:Any]]
         }
         let array=[
-            tool("read_pomodoro","读取当前计时、任务与当天事件。query 按任务名称检索全部未归档任务，offset 从 0 开始。",[
+            tool("read_pomodoro","不带参数读取当前计时、任务与当天事件。query 按名称检索，单独输入第六章或第6章可匹配6.x小节。parent 按上级编号读取直接子任务，与 query 同用时限定搜索范围。offset 从 0 开始。",[
+                "parent":["type":"string","description":"上级任务编号，如 t1，省略时搜索所有未归档任务"],
                 "query":["type":"string","maxLength":120],
                 "offset":["type":"integer","minimum":0]
             ]),

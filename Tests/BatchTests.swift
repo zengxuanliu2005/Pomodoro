@@ -96,6 +96,7 @@ private func rejectPlan(_ work: () throws -> Void) throws {
     try require(partial.batch?.rows.count == 3)
     func alias(_ id: String) -> String { context.aliases.first { $0.value == id }!.key }
     try verifyEditInstructions(context)
+    try verifyHierarchyQueries()
     let a = alias("课程甲6.1")
     let targetChange = try EditBatch(actions:[["op":"edit","id":a,"target":8]],context:context,request:"更新课程甲的预计番茄数")
     var targetState = initial
@@ -318,4 +319,58 @@ private func verifyEditInstructions(_ context: AssistantContext) throws {
     try require(batch.rows.map(\.name) == ["光路练习","6.2 反射练习"])
     try rejectPlan { _ = try EditBatch(actions:[["op":"edit","id":key("6.2"),"name":"错误"]],context:table,request:request) }
     print("限定范围否定句、混合修改漏项与冲突、表格标题列编号保留和去重通过。")
+}
+
+
+private func verifyHierarchyQueries() throws {
+    var state = Snapshot()
+    state.tasks = fixture("甲课程",pages:[2,14,26,45]) + fixture("乙课程",pages:[2,14,26,45])
+    state.tasks[0].collapsed = true
+    state.tasks.append(Todo(id:"other",name:"16.1 例题",target:1,pomos:0,done:false))
+    state.tasks.append(Todo(id:"empty",name:"空课程",target:0,pomos:0,done:false))
+    state.tasks.append(Todo(id:"old",name:"已归档样本",parentId:"空课程",target:0,pomos:0,done:true,archived:true))
+    var context = try AssistantContext(state)
+    func rows(_ data: String) throws -> [Fields] {
+        try require(!data.contains("已归档样本"))
+        let result = try JSONSerialization.jsonObject(with:Data(data.utf8)) as! Fields
+        return result["tasks"] as! [Fields]
+    }
+    let all = try rows(context.json)
+    try require(all.first?["childCount"] as? Int == 4)
+    for query in ["第六章","第6章","6.1","课程"] {
+        let found = try rows(context.read(["query":query]))
+        if query == "课程" {
+            try require(found.compactMap { $0["childCount"] as? Int } == [4,4,0])
+            try require((found[0]["childSample"] as? [String])?.count == 4)
+        } else {
+            let expected = query == "6.1" ? 2 : 8
+            try require(found.count == expected && Set(found.compactMap { $0["parent"] as? String }).count == 2)
+        }
+    }
+    let parent = all[0]["id"] as! String
+    let direct = try rows(context.read(["parent":parent]))
+    try require(direct.count == 4 && direct.allSatisfy { $0["parent"] as? String == parent })
+    let subset = try rows(context.read(["parent":parent,"query":"6.3"]))
+    try require(subset.count == 1 && (subset[0]["path"] as? String)?.hasPrefix("甲课程 › ") == true)
+    try rejectPlan { _ = try context.read(["parent":"t999"]) }
+    let fixed = context.checkedAnswer("这两个课程都没有子任务。",request:"看看第六章的两个课程有什么不同？")
+    try require(fixed.contains("甲课程 · 第6章有 4 个") && fixed.contains("乙课程 · 第6章有 4 个") && !fixed.contains("没有子任务"))
+    let stray = context.checkedAnswer("两门课均有四节，第一章完成了6.1。",request:"看看第六章的两个课程有什么不同？")
+    try require(!stray.contains("第一章") && stray.contains("第6章有 4 个") && stray.contains("（已完成）"))
+    let comparison = "甲课程有4个子任务。\n空课程有0个子任务。"
+    try require(context.checkedAnswer(comparison,request:"甲课程和空课程各有几个子任务？") == comparison)
+    let empty = "空课程没有子任务。"
+    try require(context.checkedAnswer(empty,request:"空课程有子任务吗？") == empty)
+    let positive = "两个课程都有子任务。"
+    try require(context.checkedAnswer(positive,request:"比较这两个课程") == positive)
+    state.tasks = fixture("长清单",pages:Array(1...512))
+    state.tasks.append(Todo(id:"nested",name:"附录",parentId:state.tasks[1].id,target:1,pomos:0,done:false))
+    var paged = try AssistantContext(state)
+    let first = try rows(paged.json)
+    try require(first.count == 500 && first[0]["childCount"] as? Int == 512 && first[1]["childCount"] as? Int == 1)
+    let last = try rows(paged.read(["parent":"t1","offset":500]))
+    try require(last.count == 12 && last.last?["id"] as? String == "t513")
+    let nested = try rows(paged.read(["parent":"t2"]))
+    try require(nested.count == 1 && nested[0]["name"] as? String == "附录")
+    print("中文与阿拉伯数字章节匹配、跨课程对照、折叠/已完成/归档、512 项分页和错误否定复核通过。")
 }
