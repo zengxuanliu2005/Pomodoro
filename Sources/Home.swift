@@ -171,7 +171,7 @@ struct DailyHeader:View {
                             Text(now.shortName+" 周"+now.weekday)
                             Image(systemName:"chevron.right").font(.caption2)
                         }.foregroundStyle(.secondary).font(.callout)
-                    }.buttonStyle(.plain).help("进展日历")
+                    }.buttonStyle(.plain).help("日历")
                 }
                 HStack(spacing:8){
                     Metric(symbol:"clock",name:"专注时长",number:d.minutesText,unit:"分钟",tint:.tomato)

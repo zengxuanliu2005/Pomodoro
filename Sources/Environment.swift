@@ -20,7 +20,7 @@ struct ScenePreview: View {
             if let scene {
                 SceneDescription(scene:scene)
             } else { Text("不限制任何应用，也不联动系统静音。").foregroundStyle(.secondary) }
-            Text("在侧栏的“专注环境”中设置名单。选择会保存给当前任务，未选任务时保存为默认场景。")
+            Text("在侧栏的“场景”中设置名单。选择会保存给当前任务，未选任务时保存为默认场景。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             HStack {
                 if focus.current != nil {Button("本轮解除"){focus.releaseRound();dismiss()}}

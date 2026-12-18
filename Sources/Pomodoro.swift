@@ -112,7 +112,7 @@ extension Notification.Name {
     static let openSettings = Notification.Name("Pomodoro.ShowPreferences")
 }
 enum Destination: String, Identifiable, CaseIterable {
-    case home="专注首页", calendar="进展日历", report="数据看板", focus="专注环境"
+    case home="专注", calendar="日历", report="数据", focus="场景"
     var id: String {rawValue}
     var icon: String {
         switch self {
@@ -248,10 +248,6 @@ struct ContentView: View {
     var body:some View {
         NavigationSplitView(columnVisibility:$columns) {
             VStack(alignment:.leading,spacing:12) {
-                HStack(spacing:9){
-                    Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:37,height:37)
-                    Text("番茄钟").font(.system(size:20,weight:.bold))
-                }.padding(.horizontal,15).padding(.top,8)
                 List(Destination.allCases,selection:$tab){ item in
                     Label(item.rawValue,systemImage:item.icon)
                         .font(.system(size:14,weight:.medium)).padding(.vertical,6).tag(item)
