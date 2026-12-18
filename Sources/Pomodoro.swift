@@ -400,7 +400,14 @@ struct ContentView: View {
             assistantPreferencesTab = true
             openSettings()
         }
-        .onChange(of:tab){_,_ in store.immersive=false}
+        .onChange(of:tab, initial:true) { _, destination in
+            store.assistant.currentView = destination.rawValue
+            store.assistant.referenceDate = destination == .calendar || destination == .report ? date : nil
+            store.immersive = false
+        }
+        .onChange(of:date) { _, day in
+            if tab == .calendar || tab == .report { store.assistant.referenceDate = day }
+        }
         .onExitCommand{
             if store.assistant.open {store.assistant.open=false}
             else {store.immersive=false}

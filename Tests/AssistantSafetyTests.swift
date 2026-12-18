@@ -38,7 +38,7 @@ import PlanTransport
     }
     let ambiguous = try ToolPlan(calls: [edit], context: context, request: "目录有变化")
     let shown = try chat.proposeIfNeeded(ambiguous, context: context, text: "目录有变化", state: state)
-    precondition(shown && chat.proposal?.lines.count == 1)
+    precondition(shown && chat.messages.last?.proposed.count == 1)
     chat.addPhoto(try Data(contentsOf: URL(fileURLWithPath: "Resources/Pomodoro.icns")))
     precondition(chat.proposal == nil)
     let workspace = TaskWorkspace()

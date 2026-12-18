@@ -72,6 +72,7 @@ private struct AssistantPanel: View {
     var drag: AnyGesture<DragGesture.Value>?
     @EnvironmentObject private var store: Store
     @State private var clear = false
+    @State private var imagePreview: NSImage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -90,6 +91,14 @@ private struct AssistantPanel: View {
         }
         .onDrop(of: [.fileURL, .image], isTargeted: $chat.dropTarget, perform: drop)
         .onAppear { chat.refreshKeyStatus() }
+        .sheet(isPresented: Binding(get: { imagePreview != nil }, set: { if !$0 { imagePreview = nil } })) {
+            if let imagePreview {
+                VStack {
+                    Image(nsImage: imagePreview).resizable().scaledToFit()
+                    Button("关闭") { self.imagePreview = nil }.keyboardShortcut(.cancelAction)
+                }.padding().frame(width: 550, height: 510)
+            }
+        }
         .alert("清空本次对话？", isPresented: $clear) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { chat.resetConversation() }
@@ -148,30 +157,66 @@ private struct AssistantPanel: View {
             .onChange(of:chat.error){_,_ in proxy.scrollTo("chatEnd",anchor:.bottom)}
         }
     }
+    @ViewBuilder private func changeList(_ lines: [String], pending: UUID? = nil) -> some View {
+        let rows = ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+            HStack(alignment: .top, spacing: 6) {
+                Text(line).textSelection(.enabled).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let pending {
+                    Button { chat.exclude(index, from: pending, store: store) } label: {
+                        Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22).contentShape(Rectangle())
+                    }.iconLabel("从本批跳过第 \(index+1) 项").disabled(chat.busy)
+                }
+            }
+        }
+        if lines.count > 6 {
+            DisclosureGroup("查看 \(lines.count) 条明细") {
+                VStack(alignment: .leading, spacing: 8) { rows }
+            }
+        } else {
+            rows
+        }
+    }
+
     private func bubble(_ turn:ChatTurn)->some View {
         VStack(alignment:.leading,spacing:8){
-            if turn.photoCount>0 {
+            if !turn.images.isEmpty {
+                HStack {
+                    ForEach(Array(turn.images.enumerated()), id: \.offset) { index, bytes in
+                        if let image = NSImage(data: bytes) {
+                            Button { imagePreview = image } label: {
+                                Image(nsImage: image).resizable().scaledToFill().frame(width: 42,height: 42)
+                                    .clipShape(.rect(cornerRadius: 6))
+                            }.iconLabel("查看第 \(index+1) 张截图")
+                        }
+                    }
+                }
+            } else if turn.photoCount>0 {
                 Label("\(turn.photoCount) 张截图",systemImage:"photo").font(.caption).foregroundStyle(.secondary)
             }
             Text(turn.text).textSelection(.enabled).fixedSize(horizontal:false,vertical:true).lineSpacing(3)
-            if let pending = chat.proposal, pending.id == turn.id {
+            if !turn.proposed.isEmpty {
                 Divider()
-                ForEach(Array(pending.lines.enumerated()), id: \.offset) { _, line in
-                    Text(line).font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let pending = chat.proposal, pending.id == turn.id {
+                    changeList(turn.proposed, pending: pending.plan.edits == nil ? nil : turn.id)
+                } else {
+                    DisclosureGroup("查看当时的提议") { changeList(turn.proposed) }
                 }
-                HStack {
-                    Button("取消") { chat.discardProposal() }
-                    Button("确认修改") { chat.confirm(store) }.buttonStyle(.borderedProminent)
-                }.disabled(chat.busy)
+                if chat.proposal?.id == turn.id {
+                    HStack {
+                        Button("取消") { chat.discardProposal() }
+                        Button("确认修改") { chat.confirm(store) }.buttonStyle(.borderedProminent)
+                    }.disabled(chat.busy)
+                }
             }
             if !turn.details.isEmpty {
                 Divider()
                 Label("已应用",systemImage:"checkmark.circle.fill").foregroundStyle(Color.leaf).font(.callout.bold())
-                ForEach(Array(turn.details.enumerated()),id:\.offset){_,row in
-                    Text(row).textSelection(.enabled).font(.callout).fixedSize(horizontal:false,vertical:true)
-                }
+                changeList(turn.details)
                 if let undo=chat.undo,undo.associated==turn.id {
-                    if store.state.revision==undo.revision {
+                    if undo.fieldUndo || store.state.revision==undo.revision {
                         Button(undo.label){chat.undoLast(store)}.disabled(chat.busy).buttonStyle(.link)
                     } else {
                         Text("后续进度已更新，无法撤销整批。").font(.caption).foregroundStyle(.secondary)

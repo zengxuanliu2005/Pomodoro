@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum InputSource {case native, web}
 struct Outdated:LocalizedError {
@@ -10,6 +11,7 @@ extension Snapshot {
     func browserData()throws->Data {
         var copy=self
         copy.assistantReceipt=nil
+        copy.replayed=nil
         copy.playAlert=false
         return try JSONEncoder().encode(copy)
     }
@@ -21,6 +23,7 @@ actor Engine {
     private let database:Database
     private var doc:Document
     private var undo:(token:String,revision:Int,before:Document)?
+    private var editUndo: (token: String, batch: EditBatch)?
     private var closed=false
     nonisolated let updates:AsyncStream<Snapshot>
     private let output:AsyncStream<Snapshot>.Continuation
@@ -48,10 +51,10 @@ actor Engine {
         return current(now)
     }
     @discardableResult
-    private func commit(_ next:Document,now:Double,ended:Phase?=nil)throws->Snapshot {
+    private func commit(_ next:Document,now:Double,ended:Phase?=nil,assistant:(String,Database.AssistantRecord)?=nil)throws->Snapshot {
         var changed=next
         changed.state.revision=doc.state.revision+1
-        try database.commit(changed)
+        try database.commit(changed,assistant:assistant)
         doc=changed;undo=nil
         var result=current(now)
         result.ended=ended
@@ -76,15 +79,22 @@ actor Engine {
     }
     func execute(_ bytes:Data,from origin:InputSource,at now:Double=Date.milliseconds)throws->Snapshot {
         try advance(now)
-        guard bytes.count<=128*1024,let a=try? JSONSerialization.jsonObject(with:bytes) as? Fields,
+        guard bytes.count <= (origin == .native ? 1024 : 128)*1024,let a=try? JSONSerialization.jsonObject(with:bytes) as? Fields,
               let type=a["type"] as? String else {throw LocalFailure("操作内容无效或过长。")}
-        guard try integer(a["revision"],0...Int.max)==doc.state.revision else{throw Outdated(state:current(now))}
-        var next=doc
-        if type=="assistantApply" || type=="assistantUndo" {
-            guard origin == .native,let token=a["token"] as? String,UUID(uuidString:token) != nil else {
+        let revision = try integer(a["revision"], 0...Int.max)
+        var next = doc
+        if type == "assistantApply" || type == "assistantUndo" {
+            guard origin == .native, let token = a["token"] as? String, UUID(uuidString: token) != nil else {
                 throw LocalFailure("助手操作仅限原生应用。")
             }
-            if type=="assistantUndo" {
+            if type == "assistantUndo" {
+                if let last = editUndo, last.token == token {
+                    _ = try last.batch.apply(to: &next.state)
+                    let result = try commit(next, now: now)
+                    editUndo = nil
+                    return result
+                }
+                guard revision == doc.state.revision else { throw Outdated(state: current(now)) }
                 guard let last=undo,last.token==token,last.revision==doc.state.revision else {
                     throw LocalFailure("已有新进度或应用已经重启，不能撤销这批操作。")
                 }
@@ -99,15 +109,40 @@ actor Engine {
                 try require(!t.active || (t.deadline ?? 0)>now,"原计时已到点，不能撤销。")
                 return try commit(last.before,now:now)
             }
-            let receipt=try next.applyPlan(a,now:now)
-            if receipt.changes.isEmpty && next.state.settings == doc.state.settings && next.state.timer == doc.state.timer {
-                var result=current(now)
-                result.assistantReceipt=receipt
+            let plan = a["plan"] as? Fields ?? [:]
+            var payload = a
+            payload.removeValue(forKey: "revision")
+            let bytes = try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
+            let digest = Data(SHA256.hash(data: bytes))
+            if let saved = try database.assistantRecord(token) {
+                try require(saved.digest == digest, "批次编号已用于另一项操作，请重新核对。")
+                var result = current(now)
+                result.assistantReceipt = saved.receipt
+                result.replayed = true
                 return result
             }
-            let previous=doc
-            var result=try commit(next,now:now)
-            let plan = a["plan"] as? Fields ?? [:]
+            // The actor revalidates each bound field against the latest document exactly once.
+            let edits = plan["edits"] == nil ? nil : try EditBatch.decode(plan)
+            guard revision == doc.state.revision || (edits != nil && revision < doc.state.revision) else {
+                throw Outdated(state: current(now))
+            }
+            let receipt = try next.applyPlan(a, now: now)
+            let record = Database.AssistantRecord(digest: digest, receipt: receipt)
+            if receipt.changes.isEmpty && next.state.settings == doc.state.settings && next.state.timer == doc.state.timer {
+                try database.commit(doc, assistant: (token,record))
+                var result = current(now)
+                result.assistantReceipt = receipt
+                return result
+            }
+            let inverse = try edits?.reversed(in: next.state)
+            let previous = doc
+            var result = try commit(next, now: now, assistant: (token,record))
+            editUndo = nil
+            if let inverse {
+                editUndo = (token, inverse)
+                result.assistantReceipt = receipt
+                return result
+            }
             let timerOnly = (plan["actions"] as? [Fields] ?? []).isEmpty &&
                 (plan["settings"] as? Fields ?? [:]).isEmpty
             if plan["applyNow"] as? Bool != true &&
@@ -117,6 +152,7 @@ actor Engine {
             result.assistantReceipt=receipt
             return result
         }
+        guard revision == doc.state.revision else { throw Outdated(state: current(now)) }
         try next.apply(type,a,at:now)
         return try commit(next,now:now)
     }

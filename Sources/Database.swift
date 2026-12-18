@@ -104,7 +104,19 @@ final class Database:@unchecked Sendable {
             return doc
         }
     }
-    func commit(_ doc:Document,initial:Bool=false)throws {
+    struct AssistantRecord: Codable {
+        let digest: Data
+        let receipt: Snapshot.Receipt
+    }
+
+    func assistantRecord(_ token: String) throws -> AssistantRecord? {
+        try lock.withLock {
+            guard let data = try get("assistant." + token) else { return nil }
+            return try JSONDecoder().decode(AssistantRecord.self, from: data)
+        }
+    }
+
+    func commit(_ doc:Document,initial:Bool=false,assistant:(String,AssistantRecord)?=nil)throws {
         try doc.validate()
         let encoder=JSONEncoder()
         encoder.outputFormatting=[.sortedKeys]
@@ -117,6 +129,9 @@ final class Database:@unchecked Sendable {
             try exec("BEGIN IMMEDIATE")
             do {
                 for (name,bytes) in records {try put(bytes,key:name)}
+                if let (token, record) = assistant {
+                    try put(encoder.encode(record), key: "assistant." + token)
+                }
                 try exec("COMMIT")
             } catch {
                 try? exec("ROLLBACK")

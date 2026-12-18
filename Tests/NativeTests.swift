@@ -113,6 +113,8 @@ struct NativeTests {
         print("统计差额、未知应用和异常报表验证通过。")
         try await verifyAssistant()
         try await verifyAssistantSafety(in:folder)
+        try await verifyBatchEdits(in:folder)
+        if CommandLine.arguments.contains("--vision") { try await verifyVision(in:folder) }
         try await stressEngine(in:folder)
         try await verifyEngine(in:folder)
     }

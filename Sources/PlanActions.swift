@@ -3,8 +3,12 @@ import Foundation
 extension Document {
     // Execute only a constrained tool plan against a private copy of the document.
     mutating func applyPlan(_ a:Fields,now:Double)throws->Snapshot.Receipt {
+        if let plan = a["plan"] as? Fields, plan["edits"] != nil {
+            try require(a["day"] as? String == Date(ms: now).dayKey, "已跨天，请重新核对。")
+            return try EditBatch.decode(plan).apply(to: &state)
+        }
         guard a["day"] as? String==Date(ms:now).dayKey,
-              let plan=a["plan"] as? Fields,let refs=a["refs"] as? [String:String],refs.count<=500,
+              let plan=a["plan"] as? Fields,let refs=a["refs"] as? [String:String],refs.count<=1300,
               refs.keys.allSatisfy({$0.range(of:#"^t[1-9]\d*$"#,options:.regularExpression) != nil}),
               let actions=(plan["actions"] ?? []) as? [Fields],actions.count<=100,
               let settings=(plan["settings"] ?? Fields()) as? Fields,
@@ -25,7 +29,6 @@ extension Document {
             }
             return id
         }
-        var edited: [String: Fields] = [:]
         for item in actions {
             guard let op=item["op"] as? String else {throw LocalFailure("缺少操作类型。")}
             func check(_ fields:Set<String>)throws {
@@ -53,31 +56,12 @@ extension Document {
             }
             let id=try resolve(item["id"])
             let tree=TaskTree(state.tasks)
-            guard let task=tree.tasks[id] else {throw LocalFailure("任务已变化。")}
             if ["complete","reopen","delete","archive","restore","move"].contains(op) {
                 try require(tree.branch(id).isSubset(of:Set(aliases.values)),"操作涉及未授权的子任务，请核对参考范围。")
             }
             switch op {
             case "edit":
-                try check(["id","name","target"])
-                try require(item["name"] != nil || item["target"] != nil)
-                let title=try nameOf(item["name"] ?? task.name)
-                let target=try integer(item["target"] ?? task.target,0...999)
-                if item["name"] != nil {
-                    if let prior = edited[id]?["name"] as? String, prior != title {
-                        throw LocalFailure("「\(task.name)」有两个不同的新名称，请确认后重试。")
-                    }
-                    edited[id, default: [:]]["name"] = title
-                }
-                if item["target"] != nil {
-                    if let prior = edited[id]?["target"] as? Int, prior != target {
-                        throw LocalFailure("「\(task.name)」的预计番茄数有冲突，请确认后重试。")
-                    }
-                    edited[id, default: [:]]["target"] = target
-                }
-                guard title != task.name || target != task.target else {continue}
-                try apply("edit",["id":id,"name":title,"target":target],at:now)
-                changes.append("修改 · "+tree.label(id)+(title==task.name ? "":" → "+title)+(target==task.target ? "" : "（预计 \(task.target) → \(target) 个）"))
+                throw LocalFailure("请将修改已有任务与其他操作分开核对。")
             case "move":
                 try check(["id","parent"])
                 try require(item.keys.contains("parent"))

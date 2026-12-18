@@ -1,0 +1,270 @@
+import Foundation
+import PlanTransport
+import AppKit
+import CoreText
+
+private func fixture(_ course: String, pages: [Int]) -> [Todo] {
+    var rows = [Todo(id:course,name:course,target:0,pomos:0,done:false)]
+    for (index,page) in pages.enumerated() {
+        let number = "6.\(index+1)"
+        rows.append(Todo(id:course+number,name:"\(number) 例题（第\(page)页）",parentId:course,
+                         target:index+1,pomos:1,done:index == 0))
+    }
+    return rows
+}
+
+private func lines(_ pages: [Int], columns: Int = 1, image: Int = 1) -> [DirectoryScan.Line] {
+    var lines = [DirectoryScan.Line]()
+    for (i,page) in pages.enumerated() {
+        let y = Double(i / columns) * 0.008
+        let x = Double(i % columns) * 0.5
+        let title = CGRect(x:x,y:y,width:0.20,height:0.005)
+        let digits = CGRect(x:x+0.32,y:y,width:0.10,height:0.005)
+        lines.append(.init(text:"6.\(i+1) 例题",image:image,box:title,confidence:1))
+        lines.append(.init(text:"第\(page)页",image:image,box:digits,confidence:1))
+    }
+    return lines
+}
+
+private func rejectPlan(_ work: () throws -> Void) throws {
+    do { try work() } catch { return }
+    throw LocalFailure("不应接受该提议")
+}
+
+@MainActor func verifyBatchEdits(in folder: URL) async throws {
+    let old = [2,14,26,45]
+    let updated = [3,20,43,69]
+    let request = "只按目录更新课程甲第六章四节页码，保留预计番茄数和完成状态"
+    try require(ChapterText.chapter(request) == "6","章节数字解析失败")
+    var initial = Snapshot(revision:0)
+    initial.tasks = fixture("课程甲",pages:old) + fixture("课程乙",pages:old)
+    var doc = Document(state:initial)
+    let now = Date.milliseconds
+    try doc.apply("select",["id":"课程甲6.2"],at:now)
+    try doc.apply("start",at:now)
+    try doc.apply("select",["id":"课程甲6.3"],at:now)
+    initial = doc.state
+    let context = try AssistantContext(initial)
+    let json = try JSONSerialization.jsonObject(with:Data(context.json.utf8)) as! Fields
+    try require(context.aliases[json["currentTask"] as! String] == "课程甲6.2")
+    try require(context.aliases[json["selected"] as! String] == "课程甲6.3")
+    let query = "按目录更新第六章页码"
+    var cases = 0
+    var corrections = 0
+    for pass in 0..<5 {
+        let pages = updated.map { $0 + pass*100 }
+        for kind in 0..<6 {
+            let length = kind == 1 ? 100 : 4
+            let values = length == 4 ? pages : Array(101...200).map { $0 + pass*100 }
+            var sample = Snapshot()
+            sample.tasks = fixture("课程甲",pages:length == 4 ? old : Array(1...100))
+            if kind == 4 { sample.tasks += fixture("课程乙",pages:old) }
+            var source = lines(values,columns:kind == 2 ? 2 : 1)
+            if kind == 3 { source += lines(values,image:2) }
+            if kind == 5 { source.removeLast() }
+            var review = DirectoryReview(scan: DirectoryScan(lines:source),context:try AssistantContext(sample),request:query)
+            if kind == 4 || kind == 5 {
+                let uncertain = try review.resolve()
+                try require(uncertain.batch == nil && !uncertain.issues.isEmpty)
+                try require(review.revise(kind == 4 ? "课程甲" : "6.4 第\(pages[3])页"))
+                corrections += 1
+            }
+            let result = try review.resolve()
+            guard let batch = result.batch else { throw LocalFailure("用例 \(kind) 无可用提议 \(result.issues)") }
+            let receipt = try batch.apply(to:&sample)
+            try require(receipt.changes.count == length)
+            let expected = fixture("课程甲",pages:values)
+            try require(sample.tasks.prefix(length+1).map(\.name) == expected.map(\.name))
+            let repeated = try DirectoryReview(scan:review.scan,context:AssistantContext(sample),request:request).resolve()
+            try require(repeated.batch == nil)
+            cases += 1
+        }
+    }
+    try require(cases == 30 && corrections == 10)
+    var review = DirectoryReview(scan:DirectoryScan(lines:lines(updated)),context:context,request:request)
+    let full = try review.resolve()
+    guard let batch = full.batch else { throw LocalFailure("四节未完整匹配") }
+    try require(review.revise("6.3先别动"))
+    let three = try review.resolve()
+    try require(three.batch?.rows.count == 3)
+    let conflict = DirectoryScan(lines:lines(updated)+lines([4,20,43,69],image:2))
+    var disputed = DirectoryReview(scan:conflict,context:context,request:request)
+    let unresolved = try disputed.resolve()
+    try require(unresolved.batch == nil)
+    try require(disputed.revise("先改能确定的"))
+    let partial = try disputed.resolve()
+    try require(partial.batch?.rows.count == 3)
+    func alias(_ id: String) -> String { context.aliases.first { $0.value == id }!.key }
+    let a = alias("课程甲6.1")
+    let targetChange = try EditBatch(actions:[["op":"edit","id":a,"target":8]],context:context,request:"更新课程甲的预计番茄数")
+    var targetState = initial
+    _ = try targetChange.apply(to:&targetState)
+    try require(targetState.tasks[1].target == 8 && targetState.tasks[1].name == initial.tasks[1].name)
+    let titleChange = try EditBatch(actions:[["op":"edit","id":a,"name":"6.1 习题"]],context:context,request:"课程甲第六章改名")
+    _ = try titleChange.apply(to:&targetState)
+    try require(targetState.tasks[1].target == 8 && targetState.tasks[1].name == "6.1 习题")
+    try rejectPlan { _ = try batch.apply(to:&targetState) }
+    for mode in ["move","archive","delete"] {
+        var changed = initial
+        if mode == "move" { changed.tasks[4].parentId = "课程乙" }
+        if mode == "archive" { changed.tasks[4].archived = true }
+        if mode == "delete" { changed.tasks.remove(at:4) }
+        let before = changed.tasks.map(\.name)
+        try rejectPlan { _ = try batch.apply(to:&changed) }
+        try require(changed.tasks.map(\.name) == before)
+    }
+    let b = alias("课程乙6.1")
+    for bad in [
+        [["op":"edit","id":b,"page":3]],
+        [["op":"edit","id":a,"page":3,"target":0]],
+        [["op":"edit","id":a,"name":"6.1 错课（第3页）"]],
+        [["op":"edit","id":a,"page":3],["op":"edit","id":a,"page":4]],
+        Array(repeating:["op":"edit","id":a,"page":3],count:101)
+    ] as [[Fields]] {
+        try rejectPlan { _ = try EditBatch(actions:bad,context:context,request:request) }
+    }
+    var large = Snapshot()
+    large.tasks = (1...5000).map { Todo(id:"item\($0)",name:"第\($0)节",target:1,pomos:0,done:false) }
+    large.selectedId = "item5000"
+    var lookup = try AssistantContext(large)
+    try require(lookup.aliases.values.contains("item5000"))
+    let first = lookup.aliases
+    let extra = try lookup.read(["query":"第501节"])
+    try require(extra.contains("第501节") && lookup.aliases.values.contains("item501"))
+    try require(first.allSatisfy { lookup.aliases[$0.key] == $0.value })
+    let page = try lookup.read(["offset":500])
+    try require(page.contains("第501节"))
+    let actions: [Fields] = (1...100).map { ["op":"edit","id":"t\($0)","name":"更新 \($0)"] }
+    let started = DispatchTime.now().uptimeNanoseconds
+    let hundred = try EditBatch(actions:actions,context:lookup,request:"批量改名")
+    let hundredLines = try hundred.apply(to:&large)
+    try require(hundredLines.changes.count == 100)
+    print("5000 项中校验并编辑 100 项（毫秒）",Double(DispatchTime.now().uptimeNanoseconds-started)/1e6)
+    let db = try Database(folder.appendingPathComponent("bulk"))
+    try db.commit(doc,initial:true)
+    let engine = try Engine(db)
+    var state = try await engine.open(at:now)
+    func payload(_ type:String,_ revision:Int,_ fields:Fields) throws -> Data {
+        var data = fields
+        data["revision"] = revision
+        data["type"] = type
+        return try JSONSerialization.data(withJSONObject:data)
+    }
+    let token = UUID().uuidString
+    let fields: Fields = ["token":token,"plan":try batch.fields,"day":context.date]
+    let original = try payload("assistantApply",state.revision,fields)
+    state = try await engine.execute(payload("edit",state.revision,["id":"课程乙6.2","name":"网页另改"]),from:.web,at:now)
+    state = try await engine.execute(original,from:.native,at:now)
+    try require(state.assistantReceipt?.changes.count == 4 && state.timer == initial.timer)
+    try require(state.tasks.map(\.id) == initial.tasks.map(\.id) && state.tasks.map(\.done) == initial.tasks.map(\.done))
+    try require(state.tasks.map(\.pomos) == initial.tasks.map(\.pomos) && state.tasks.map(\.target) == initial.tasks.map(\.target))
+    let replay = try await engine.execute(original,from:.native,at:now)
+    try require(replay.replayed == true && replay.revision == state.revision)
+    state = try await engine.execute(payload("fold",state.revision,["id":"课程甲"]),from:.native,at:now)
+    state = try await engine.execute(payload("select",state.revision,["id":"课程乙6.2"]),from:.native,at:now)
+    state = try await engine.execute(payload("assistantUndo",state.revision,["token":token]),from:.native,at:now)
+    try require(state.tasks.prefix(5).map(\.name) == initial.tasks.prefix(5).map(\.name))
+    try require(state.tasks.contains { $0.name == "网页另改" } && state.selectedId == "课程乙6.2" && state.timer == initial.timer)
+    var second = fields
+    second["token"] = UUID().uuidString
+    state = try await engine.execute(payload("assistantApply",state.revision,second),from:.native,at:now)
+    state = try await engine.execute(payload("edit",state.revision,["id":"课程甲6.4","name":"网页同项"]),from:.web,at:now)
+    let cancel = try payload("assistantUndo",state.revision,["token":second["token"]!])
+    do { _ = try await engine.execute(cancel,from:.native,at:now); fatalError("覆盖了网页改动") } catch is LocalFailure {}
+    let onDisk = try db.read()!.state
+    try require(onDisk.revision == state.revision && onDisk.tasks.map(\.name) == state.tasks.map(\.name))
+    let addToken = UUID().uuidString
+    var create: Fields = ["token":addToken,"plan":["actions":[["op":"add","id":"n1","name":"新增练习"]]],
+                          "day":context.date,"refs":[String:String]()]
+    state = try await engine.execute(payload("assistantApply",state.revision,create),from:.native,at:now)
+    await engine.shutdown()
+    let reopened = try Engine(db)
+    let dedup = try await reopened.execute(payload("assistantApply",state.revision,create),from:.native,at:now)
+    try require(dedup.replayed == true && dedup.tasks.filter{$0.name == "新增练习"}.count == 1)
+    create["plan"] = ["actions":[["op":"add","id":"n1","name":"其他练习"]]]
+    do { _ = try await reopened.execute(payload("assistantApply",state.revision,create),from:.native,at:now); fatalError() } catch is LocalFailure {}
+    await reopened.shutdown()
+    print("30 组目录与 10 组澄清、课程与字段保护、5000 项检索、跨端撤回和重启防重通过。")
+}
+
+
+// Optional integration test. The normal suite uses deterministic observation fixtures.
+@MainActor func verifyVision(in folder: URL) async throws {
+        for (label,width,height,points,count,step) in [("normal",1000,490,31,4,95),("dense",1000,840,18,20,38),("long",1000,4800,24,100,46)] {
+            let ctx=CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(CGColor.white)
+            ctx.fill(CGRect(x:0,y:0,width:width,height:height))
+            func draw(_ text:String,_ x:Int,_ y:Int){
+                let string=NSAttributedString(string:text,attributes:[.font:NSFont.systemFont(ofSize:CGFloat(points)),.foregroundColor:NSColor.black])
+                ctx.textPosition=CGPoint(x:x,y:y)
+                CTLineDraw(CTLineCreateWithAttributedString(string),ctx)
+            }
+            let titles=["电磁势与规范变换","推迟势","远区展开与电偶极辐射","磁偶极与电四极辐射"]
+            for row in 0..<count {
+                let y=height-60-step*row
+                draw("6.\(row+1)  "+titles[row%4],30,y)
+                let page = row<4 ? [3,20,43,69][row] : 70+row*3
+                draw("第 \(page) 页",790,y)
+            }
+            let src=ctx.makeImage()!
+            let bytes=NSBitmapImageRep(cgImage:src).representation(using:.png,properties:[:])!
+            let photo = try AssistantPhoto.prepare(bytes)
+            if label == "normal" {
+                try await verifyDirectoryChat(folder:folder,bytes:bytes,titles:titles)
+            }
+            let scan = try await DirectoryScan.recognize([photo])
+            let groups = Dictionary(grouping: scan.entries, by: \.section)
+            var correct = 0
+            for row in 0..<count {
+                let page = row<4 ? [3,20,43,69][row] : 70+row*3
+                let candidates = groups["6.\(row+1)"] ?? []
+                if !candidates.isEmpty && candidates.allSatisfy({ $0.title == titles[row%4] && $0.page == page }) {
+                    correct += 1
+                }
+            }
+            print("Vision", label, correct, "/", count, "未确认",scan.unreadable.sorted())
+            try require(correct * 100 >= count * 98, "清晰目录识别率未达到 98%")
+        }
+}
+
+@MainActor private func verifyDirectoryChat(folder: URL, bytes: Data, titles: [String]) async throws {
+    let url = folder.appendingPathComponent("directoryChat")
+    var original = fixture("物理", pages:[2,14,26,45])
+    for index in titles.indices {
+        original[index+1].name = original[index+1].name.replacingOccurrences(of:"例题",with:titles[index])
+    }
+    var document = Document()
+    document.state.tasks = original
+    try Database(url).commit(document,initial:true)
+    let store = Store(config:Configuration(root:url))
+    store.start()
+    for _ in 0..<300 where !store.connected { try await Task.sleep(for:.milliseconds(10)) }
+    try require(store.connected,"测试库打开失败")
+    let chat = store.assistant
+    func send(_ text: String) async throws {
+        chat.draft = text
+        chat.submit(store)
+        for _ in 0..<1000 where chat.busy { try await Task.sleep(for:.milliseconds(10)) }
+        try require(!chat.busy && chat.error == nil,chat.error ?? "本地目录解析超时")
+    }
+    chat.addPhoto(bytes)
+    try await send("第六章先列出差异，等我确认")
+    try require(chat.proposal?.plan.edits?.rows.count == 4 && store.state.tasks.map(\.name) == original.map(\.name))
+    try await send("先跳过 6.3")
+    try require(chat.proposal?.plan.edits?.rows.count == 3)
+    try await send("是的")
+    try require(store.state.tasks[1].name.contains("第3页") && store.state.tasks[1].done)
+    try require(store.state.tasks[3].name.contains("第26页") && store.state.tasks[4].name.contains("第69页"))
+    _ = await store.perform("fold",["id":"物理"])
+    try await send("撤销")
+    try require(store.state.tasks.map(\.name) == original.map(\.name) && store.state.tasks[0].collapsed == true)
+    try await send("按刚才图片更新页码")
+    try await send("确认")
+    try require(store.state.tasks[3].name.contains("第43页"))
+    let version = store.state.revision
+    chat.addPhoto(bytes)
+    try await send("再核对第六章页码")
+    try require(chat.proposal == nil && store.state.revision == version)
+    await store.stop()
+    print("真实图像 → 差异 → 排除 6.3 → 确认 → 折叠 → 撤回 → 追问原图 → 重复核对通过。")
+}

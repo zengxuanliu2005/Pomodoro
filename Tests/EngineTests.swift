@@ -146,8 +146,8 @@ func verifyEngine(in folder:URL)async throws {
     let one=try await engine.execute(request,from:.native)
     precondition(one.revision==1 && one.tasks.count==3 && one.settings.focus==40 && one.history[day]?.planned?.count==1)
     let sameTask=one.tasks[0]
-    let unchanged:Fields=["token":UUID().uuidString,"day":day,"refs":["t1":sameTask.id],
-                          "plan":["actions":[["op":"edit","id":"t1","name":sameTask.name]]]]
+    let noEdit = try EditBatch(actions:[["op":"edit","id":"t1","name":sameTask.name]],context:AssistantContext(one),request:"改名")
+    let unchanged:Fields=["token":UUID().uuidString,"day":day,"refs":["t1":sameTask.id],"plan":try noEdit.fields]
     var directory=Document()
     let oldPages=[2,14,26,45],newPages=[3,20,43,69]
     directory.state.tasks=oldPages.enumerated().map{index,page in
@@ -157,11 +157,14 @@ func verifyEngine(in folder:URL)async throws {
     let edits:[Fields]=newPages.enumerated().map{index,page in
         ["op":"edit","id":"t\(index+1)","name":"6.\(index+1)（第\(page)页）"]
     }
-    let update:Fields=["day":day,"refs":sectionRefs,"plan":["actions":edits]]
-    let receipt=try directory.applyPlan(update,now:Date.milliseconds)
+    func update() throws -> Fields {
+        let batch = try EditBatch(actions: edits,context: AssistantContext(directory.state),request:"更新页码")
+        return ["day":day,"refs":sectionRefs,"plan":try batch.fields]
+    }
+    let receipt=try directory.applyPlan(update(),now:Date.milliseconds)
     precondition(receipt.changes.count==4 && directory.state.tasks[0].done)
     precondition(directory.state.tasks.map(\.name)==edits.map{$0["name"] as! String})
-    let repeatReceipt=try directory.applyPlan(update,now:Date.milliseconds)
+    let repeatReceipt=try directory.applyPlan(update(),now:Date.milliseconds)
     precondition(repeatReceipt.changes.isEmpty)
     let noChange=try await engine.execute(payload("assistantApply",1,unchanged),from:.native)
     precondition(noChange.revision==one.revision && noChange.assistantReceipt?.changes.isEmpty==true)
@@ -169,9 +172,14 @@ func verifyEngine(in folder:URL)async throws {
     precondition(stale==409)
     let after=try await engine.execute(payload("assistantUndo",1,["token":token]),from:.native)
     precondition(after.tasks.isEmpty && after.history.isEmpty && after.settings==initial.settings)
-    _=try await engine.execute(payload("assistantApply",2,fields),from:.native)
+    let repeated = try await engine.execute(payload("assistantApply",2,fields),from:.native)
+    precondition(repeated.replayed == true && repeated.revision == 2 && repeated.tasks.isEmpty)
+    var nextBatch = fields
+    let nextToken = UUID().uuidString
+    nextBatch["token"] = nextToken
+    _=try await engine.execute(payload("assistantApply",2,nextBatch),from:.native)
     _=try await engine.execute(payload("select",3,["id":NSNull()]),from:.web)
-    do {_=try await engine.execute(payload("assistantUndo",4,["token":token]),from:.native);fatalError()} catch {}
+    do {_=try await engine.execute(payload("assistantUndo",4,["token":nextToken]),from:.native);fatalError()} catch {}
     let onDisk=try db.read()
     precondition(onDisk?.state.revision==4 && onDisk?.state.tasks.count==3)
     rejected{_ = try Database(url)}

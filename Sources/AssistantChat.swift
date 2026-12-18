@@ -18,24 +18,49 @@ import PlanTransport
         let revision: Int
         let associated: UUID
         let timerAction: String?
+        let fieldUndo: Bool
         var label: String { timerAction ?? "撤销本次修改" }
     }
     struct Proposal {
         let id: UUID
         let plan: ToolPlan
         let context: AssistantContext
-        let lines: [String]
     }
     @Published private(set) var proposal: Proposal?
 
+    private var recentScan: DirectoryScan?
+    private var directoryReview: DirectoryReview?
+
     func discardProposal() {
+        directoryReview = nil
         proposal = nil
+    }
+
+    func exclude(_ index: Int, from turn: UUID, store: Store) {
+        guard !busy, let pending = proposal, pending.id == turn,
+              let batch = pending.plan.edits, batch.rows.indices.contains(index) else { return }
+        let omitted = batch.rows[index].id
+        guard let old = pending.context.tree.tasks[omitted] else { return }
+        do {
+            if var review = directoryReview, let section = ChapterText.section(old.name) {
+                review.exclusions.insert(section)
+                try present(review, state:store.state)
+            } else {
+                discardProposal()
+                let keep = Set(batch.rows.map(\.id)).subtracting([omitted])
+                let revised = try ToolPlan(batch:batch.selecting(keep))
+                _ = try proposeIfNeeded(revised, context:pending.context, text:"待核对", state:store.state)
+            }
+        } catch {
+            discardProposal()
+            self.error = DeepSeek.message(error)
+        }
     }
 
     func confirm(_ store: Store, reply: String = "确认") {
         guard !busy, let pending = proposal else { return }
-        proposal = nil
-        guard pending.context.revision == store.state.revision, pending.context.date == Date().dayKey else {
+        discardProposal()
+        guard pending.plan.edits != nil || pending.context.revision == store.state.revision, pending.context.date == Date().dayKey else {
             error = "清单或日期已变化，请重新核对。"
             return
         }
@@ -50,6 +75,8 @@ import PlanTransport
             catch { self.error = DeepSeek.message(error) }
         }
     }
+    var currentView: String?
+    var referenceDate: Date?
     private var sessionKey=""
     private var work:Task<Void,Never>?
     @Published var progress=""
@@ -59,7 +86,7 @@ import PlanTransport
     func resetConversation() {
         guard !busy else {return}
         draft=""; photos=[]; messages=[]
-        error=nil;undo=nil;proposal=nil
+        error=nil;undo=nil;discardProposal();recentScan=nil
     }
     func configure(key:String,remember:Bool)throws {
         let cleaned=key.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -89,7 +116,7 @@ import PlanTransport
             guard photos.reduce(0,{$0+$1.jpeg.count})+photo.jpeg.count<=12*1024*1024 else {
                 throw LocalFailure("这批截图压缩后超过 12 MB，请分开发送。")
             }
-            proposal=nil;photos.append(photo);error=nil
+            discardProposal();recentScan=nil;photos.append(photo);error=nil
         } catch {self.error=error.localizedDescription}
     }
     func readPhoto(_ url:URL) {
@@ -116,8 +143,14 @@ import PlanTransport
         if entered.range(of:#"sk-[A-Za-z0-9_-]{20,}"#,options:.regularExpression) != nil {
             draft="";error="检测到疑似密钥，已清空输入并阻止发送。请在设置的“AI 助手”中填写。";return
         }
-        if photos.isEmpty && proposal != nil {
+        guard entered.count <= 12000 else { error = "每条消息最多 12000 个字符。"; return }
+        if photos.isEmpty {
+            if !messages.suffix(12).contains(where: { !$0.images.isEmpty }) { recentScan = nil }
             if AssistantIntent.confirms(entered) {
+                guard proposal != nil else {
+                    error = "没有可确认的修改。请先指定要改的内容。"
+                    return
+                }
                 draft = ""
                 confirm(store, reply: entered)
                 return
@@ -125,20 +158,48 @@ import PlanTransport
             if ["取消","算了","不要了","放弃"].contains(entered) {
                 discardProposal()
                 draft = ""
-                messages.append(ChatTurn(user: false, text: "已取消待确认的修改。"))
+                messages.append(ChatTurn(user:false,text:"已取消待确认的修改。"))
+                return
+            }
+            if var review = directoryReview, review.revise(entered) {
+                messages.append(ChatTurn(user:true,text:entered))
+                draft = ""
+                do { try present(review, state:store.state) }
+                catch { discardProposal(); self.error = DeepSeek.message(error) }
+                return
+            }
+            if let pending = proposal, let batch = pending.plan.edits,
+               let section = ChapterText.section(entered),
+               ChapterText.mentions("排除|先别动|跳过|不改|去掉", in:entered) {
+                let ids = Set(batch.rows.filter {
+                    ChapterText.section(pending.context.tree.tasks[$0.id]?.name ?? "") != section
+                }.map(\.id))
+                guard ids.count < batch.rows.count else { error = "清单里没有这一节。"; return }
+                discardProposal()
+                messages.append(ChatTurn(user:true,text:entered))
+                draft = ""
+                do {
+                    let plan = try ToolPlan(batch:batch.selecting(ids))
+                    _ = try proposeIfNeeded(plan,context:pending.context,text:entered,state:store.state)
+                } catch { self.error = DeepSeek.message(error) }
                 return
             }
         }
-        proposal = nil
+        discardProposal()
         if photos.isEmpty && ["撤销","撤销上次修改","撤销本次修改","撤销上一次操作"].contains(draft.trimmingCharacters(in:.whitespacesAndNewlines)) {
-            guard let undo,undo.revision==store.state.revision else {
+            guard let undo,undo.fieldUndo || undo.revision==store.state.revision else {
                 error="当前没有可以安全撤销的助手操作。";return
             }
             messages.append(ChatTurn(user:true,text:draft));draft=""
             undoLast(store);return
         }
         let text=entered.isEmpty ? "请先描述这张图片，不修改任务。":entered
-        guard text.count<=12000 else {error="每条消息最多 12000 个字符。";return}
+        let canUseImage = !photos.isEmpty || recentScan != nil
+        if canUseImage && DirectoryReview.relevant(text) &&
+            (!photos.isEmpty || ChapterText.mentions("图|目录|页码|起始页|差异",in:text)) {
+            reviewDirectory(text,store:store)
+            return
+        }
         #if PREVIEW
         let requestKey="test-only-preview"
         #else
@@ -154,7 +215,7 @@ import PlanTransport
         }
         #endif
         do {
-            let ctx=try AssistantContext(store.state)
+            let ctx=try AssistantContext(store.state,view:currentView,referenceDate:referenceDate)
             let session=try DeepSeek.conversation(key:requestKey,context:ctx,turns:messages,text:text,photos:photos)
             let attachments=photos
             let original=draft
@@ -164,15 +225,11 @@ import PlanTransport
             work=Task {
                 defer {self.work=nil;self.busy=false;self.applying=false}
                 do {
-                    try await run(session,context:ctx,text:text,store:store)
-                    // Retain only the newest batch while its turn is in the request window.
-                    let recent=messages.suffix(12).startIndex
-                    for index in messages.indices where !messages[index].images.isEmpty && (index < recent || !attachments.isEmpty) {
-                        messages[index].images=[]
-                    }
-                    if !attachments.isEmpty, let index=messages.lastIndex(where:{$0.id==outgoing.id}) {
-                        messages[index].images=attachments.map(\.jpeg)
-                    }
+                    let scan = attachments.isEmpty ? nil : try? await DirectoryScan.recognize(attachments)
+                    try Task.checkCancellation()
+                    try await run(session,context:ctx,text:text,store:store,requestKey:requestKey)
+                    if !attachments.isEmpty { recentScan = scan }
+                    retainAttachments(attachments, for: outgoing.id)
                 } catch {
                     if messages.last?.id==outgoing.id {messages.removeLast()}
                     draft=original;photos=attachments
@@ -183,13 +240,88 @@ import PlanTransport
             }
         }catch{self.error=DeepSeek.message(error)}
     }
+    private func retainAttachments(_ attachments: [AssistantPhoto], for turn: UUID) {
+        let recent = messages.suffix(12).startIndex
+        for index in messages.indices where !messages[index].images.isEmpty && (index < recent || !attachments.isEmpty) {
+            messages[index].images = []
+        }
+        if !attachments.isEmpty, let index = messages.lastIndex(where: { $0.id == turn }) {
+            messages[index].images = attachments.map(\.jpeg)
+        }
+        if !messages.suffix(12).contains(where: { !$0.images.isEmpty }) { recentScan = nil }
+    }
+
+    private func reviewDirectory(_ text: String, store: Store) {
+        let attachments = photos
+        let original = draft
+        let snapshot = store.state
+        let outgoing = ChatTurn(user:true,text:text,photoCount:attachments.count)
+        messages.append(outgoing)
+        busy = true
+        draft = ""
+        photos = []
+        error = nil
+        progress = "正在核对目录和页码…"
+        work = Task {
+            defer { work = nil; busy = false }
+            do {
+                let scan: DirectoryScan
+                if attachments.isEmpty, let latest = recentScan {
+                    scan = latest
+                } else {
+                    scan = try await DirectoryScan.recognize(attachments)
+                }
+                try Task.checkCancellation()
+                let context = try AssistantContext(snapshot)
+                try present(DirectoryReview(scan:scan,context:context,request:text),state:store.state)
+                recentScan = scan
+                retainAttachments(attachments, for: outgoing.id)
+            } catch {
+                discardProposal()
+                if messages.last?.id == outgoing.id { messages.removeLast() }
+                draft = original
+                photos = attachments
+                self.error = error is CancellationError ? "已停止，原图已保留。" :
+                    ((error as? LocalFailure)?.localizedDescription ?? "无法识别目录，请裁剪清晰的章节和页码。")
+            }
+        }
+    }
+
+    private func present(_ review: DirectoryReview, state: Snapshot) throws {
+        proposal = nil
+        directoryReview = review
+        error = nil
+        let result = try review.resolve()
+        guard let batch = result.batch else {
+            if result.issues.isEmpty {
+                directoryReview = nil
+                messages.append(ChatTurn(user:false,text:"已核对，无需更新页码。"))
+            } else {
+                let issues = result.issues.prefix(8).joined(separator:"\n")
+                let hint = result.notes.isEmpty ? "" : "\n可补充节号和页码，或回复“先改能确定的”。"
+                messages.append(ChatTurn(user:false,text:issues+hint))
+            }
+            return
+        }
+        let plan = try ToolPlan(batch:batch)
+        _ = try proposeIfNeeded(plan,context:review.context,text:review.request,state:state)
+        if let last = messages.indices.last, messages[last].id == proposal?.id {
+            let skipped = result.issues.isEmpty ? "" : "\n跳过：" + result.issues.joined(separator:"、")
+            messages[last].text = "待核对 \(batch.rows.count) 项页码。" + skipped
+            messages[last].proposed = zip(messages[last].proposed,result.notes).map { line, note in
+                line + " · " + note
+            }
+        }
+    }
+
     func cancel() {
         if !applying {work?.cancel()}
     }
-    func run(_ session:DeepSeekSession,context:AssistantContext,text:String,store:Store) async throws {
+    func run(_ session:DeepSeekSession,context:AssistantContext,text:String,store:Store,requestKey:String) async throws {
         // Permit reads before one atomic mutation. A follow-up summary never
         // has permission to repeat or extend a committed transaction.
-        for turn in 0..<4 {
+        var context = context
+        for turn in 0..<8 {
             let answer:ToolAnswer
             #if PREVIEW
             try await Task.sleep(for:.milliseconds(350))
@@ -204,11 +336,13 @@ import PlanTransport
                 return
             }
             for read in answer.calls where read.name=="read_pomodoro" {
-                guard let fields=try? JSONSerialization.jsonObject(with:Data(read.arguments.utf8)) as? [String:Any],fields.isEmpty else {
+                guard let fields=try? JSONSerialization.jsonObject(with:Data(read.arguments.utf8)) as? [String:Any] else {
                     throw LocalFailure("读取工具参数异常，没有执行。")
                 }
                 progress="正在核对计时和任务…"
-                await session.result(context.json,for:read)
+                let data = try context.read(fields)
+                guard !data.contains(requestKey) else { throw LocalFailure("检索结果包含当前密钥，已停止发送。") }
+                await session.result(data,for:read)
             }
             let writes=answer.calls.filter{$0.name != "read_pomodoro"}
             if writes.isEmpty {continue}
@@ -218,7 +352,7 @@ import PlanTransport
             applying=true;progress="正在同步任务和计时…"
             let result=try await execute(plan,context:context,store:store)
             applying=false
-            guard let result else {return}
+            guard let result, plan.edits == nil else {return}
             progress="已写入，正在整理回复…"
             #if !PREVIEW
             for call in writes {await session.result(result,for:call)}
@@ -232,24 +366,25 @@ import PlanTransport
         throw LocalFailure("助手反复请求读取信息，已停止。没有执行修改。")
     }
     func proposeIfNeeded(_ plan: ToolPlan, context: AssistantContext, text: String, state: Snapshot) throws -> Bool {
-        guard state.revision == context.revision else { throw LocalFailure("清单已变化，请重新核对。") }
+        guard plan.edits != nil || state.revision == context.revision else { throw LocalFailure("清单已变化，请重新核对。") }
         let actions = plan.changes["actions"] as? [Fields] ?? []
         let settings = plan.changes["settings"] as? Fields ?? [:]
         let timer = plan.changes["timer"] as? String ?? "none"
         let reset = plan.changes["applyNow"] as? Bool == true
-        let risky = actions.contains { ["archive","delete","complete","reopen","move"].contains($0["op"] as? String ?? "") }
+        let risky = actions.contains { !["add","select","plan","unplan"].contains($0["op"] as? String ?? "") }
         let mixed = !actions.isEmpty && (!settings.isEmpty || timer != "none")
-        let singleEdit = actions.count == 1 && actions.first?["op"] as? String == "edit"
-        let directRename = singleEdit && actions[0]["target"] == nil &&
-            (actions[0]["name"] as? String).map { !$0.isEmpty && text.contains($0) } == true &&
-            (actions[0]["id"] as? String).flatMap { context.aliases[$0] }.map { id in
-                guard let old = state.tasks.first(where: { $0.id == id }) else { return false }
-                return text.contains(old.name) && state.tasks.filter { $0.name == old.name }.count == 1
-            } == true
-        guard AssistantIntent(text) == .review || risky || reset || mixed || actions.count > 1 ||
-                (singleEdit && !directRename) || !settings.isEmpty else { return false }
+        if let edits = plan.edits {
+            if edits.rows.count == 1, let row = edits.rows.first,
+               let name = row.name, let old = row.oldName, row.target == nil,
+               text.contains(name), text.contains(old), AssistantIntent(text) == .write,
+               state.tasks.filter({ $0.name == old }).count == 1 {
+                return false
+            }
+        } else if AssistantIntent(text) != .review && !risky && !reset && !mixed && actions.count <= 1 && settings.isEmpty {
+            return false
+        }
         var copy = Document(state: state)
-        let receipt = try copy.applyPlan(["day":context.date,"refs":context.aliases,"plan":plan.changes], now: Date.milliseconds)
+        let receipt = try copy.applyPlan(["day":context.date,"refs":plan.edits == nil ? context.aliases : [:],"plan":plan.changes], now: Date.milliseconds)
         var lines = receipt.changes
         if copy.state.settings != state.settings {
             let s = copy.state.settings
@@ -260,24 +395,28 @@ import PlanTransport
             messages.append(ChatTurn(user: false, text: "内容已一致，无需修改。"))
             return true
         }
-        let turn = ChatTurn(user: false, text: "请核对以下修改。")
+        let turn = ChatTurn(user: false, text: "请核对以下修改。", proposed: lines)
         messages.append(turn)
-        proposal = Proposal(id: turn.id, plan: plan, context: context, lines: lines)
+        proposal = Proposal(id: turn.id, plan: plan, context: context)
         return true
     }
 
     private func execute(_ answer:ToolPlan,context:AssistantContext,store:Store) async throws -> String? {
-        let token=UUID().uuidString
+        let token = answer.token
         let before=store.state
-        guard before.revision==context.revision else{
+        guard answer.edits != nil || before.revision==context.revision else{
             throw LocalFailure("生成计划期间计时或任务发生了变化。没有覆盖新进度，请重新发送。")
         }
-        let args:[String:Any]=["token":token,"day":context.date,"refs":context.aliases,"plan":answer.changes]
+        let args:[String:Any]=["token":token,"day":context.date,"refs":answer.edits == nil ? context.aliases : [:],"plan":answer.changes]
         guard await store.perform("assistantApply",args,revision:context.revision),let after=store.planResult,
               let receipt=after.assistantReceipt else {
             throw LocalFailure(store.actionError ?? "未收到保存结果，请先核对任务清单。")
         }
-        if after.revision == before.revision {
+        if after.replayed == true {
+            messages.append(ChatTurn(user:false,text:"这批操作之前已处理，未重复执行。"))
+            return nil
+        }
+        if after.revision == before.revision || (answer.edits != nil && receipt.changes.isEmpty) {
             messages.append(ChatTurn(user:false,text:"核对后，任务已经符合这次提交的修改，无需更新。"))
             return nil
         }
@@ -309,17 +448,17 @@ import PlanTransport
             }
         }
         details.append(contentsOf:receipt.changes.filter{!$0.hasPrefix("新增 · ") && !$0.hasPrefix("今日 · ")})
-        let result=ChatTurn(user:false,text:"已完成，以下为本机实际修改。",details:details)
+        let result=ChatTurn(user:false,text:answer.edits == nil ? "已完成，以下为本机实际修改。" : "已更新 \(receipt.changes.count) 项。",details:details)
         messages.append(result)
         let timerOnly = (answer.changes["actions"] as? [Fields] ?? []).isEmpty &&
             (answer.changes["settings"] as? Fields ?? [:]).isEmpty
-        let changedStatus = after.timer.status != before.timer.status
+        let changedStatus = answer.edits == nil && after.timer.status != before.timer.status
         if answer.changes["applyNow"] as? Bool == true || (changedStatus && !timerOnly) {
             undo = nil
             messages[messages.count - 1].details.append("计时已变更。本次操作无法整批撤销。")
         } else {
             let action = changedStatus ? (after.timer.active ? "暂停并保留记录" : "继续计时") : nil
-            undo = Undo(token: token, revision: after.revision, associated: result.id, timerAction: action)
+            undo = Undo(token: token, revision: after.revision, associated: result.id, timerAction: action, fieldUndo: answer.edits != nil)
         }
         let response:[String:Any]=["success":true,"changed":details,"operationCount":receipt.changes.count]
         if let data=try? JSONSerialization.data(withJSONObject:response) {return String(decoding:data,as:UTF8.self)}
@@ -327,10 +466,11 @@ import PlanTransport
     }
     func undoLast(_ store:Store) {
         guard let last=undo,!busy else{return}
+        discardProposal()
         busy=true;applying=true;progress="正在撤销…"
         Task {
             defer {busy=false;applying=false}
-            if await store.perform("assistantUndo",["token":last.token],revision:last.revision) {
+            if await store.perform("assistantUndo",["token":last.token],revision:last.fieldUndo ? store.state.revision : last.revision) {
                 undo=nil
                 messages.append(ChatTurn(user:false,text:last.timerAction == nil ? "已撤销刚才的修改。" : "已更新计时，保留实际专注时长。"))
             } else {error=store.actionError ?? "无法撤销这一轮修改。"}

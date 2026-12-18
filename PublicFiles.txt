@@ -11,6 +11,8 @@ Sources/Calendar.swift
 Sources/Connection.swift
 Sources/Database.swift
 Sources/DeepSeek.swift
+Sources/DirectoryScan.swift
+Sources/EditBatch.swift
 Sources/Engine.swift
 Sources/Environment.swift
 Sources/FocusManager.swift
@@ -27,6 +29,7 @@ Sources/TaskActions.swift
 Sources/Tasks.swift
 TESTING.md
 Tests/AssistantSafetyTests.swift
+Tests/BatchTests.swift
 Tests/EngineTests.swift
 Tests/NativeTests.swift
 Tests/StressTests.swift

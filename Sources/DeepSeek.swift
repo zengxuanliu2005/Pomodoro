@@ -59,11 +59,17 @@ enum KeyVault {
 struct AssistantPhoto: Identifiable,Sendable {
     let id=UUID()
     let jpeg:Data
+    let original:Data
     static let maxBytes=24*1024*1024
     static func prepare(_ data:Data)throws -> Self {
         guard !data.isEmpty,data.count<=maxBytes, let source=CGImageSourceCreateWithData(data as CFData,nil) else {
             throw LocalFailure("请使用 24 MB 以内的本地图片。")
         }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString:Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...12000).contains(width), (1...12000).contains(height),
+              width * height <= 32000000 else { throw LocalFailure("图片分辨率过大，请裁剪目录后分开发送。") }
         let options:[CFString:Any]=[kCGImageSourceCreateThumbnailFromImageAlways:true,
                                   kCGImageSourceThumbnailMaxPixelSize:2400,
                                   kCGImageSourceCreateThumbnailWithTransform:true]
@@ -78,7 +84,7 @@ struct AssistantPhoto: Identifiable,Sendable {
         guard CGImageDestinationFinalize(dest),result.length <= 5*1024*1024 else {
             throw LocalFailure("图片过大，请裁剪到需要识别的区域。")
         }
-        return Self(jpeg:result as Data)
+        return Self(jpeg:result as Data,original:data)
     }
 }
 
@@ -89,34 +95,45 @@ struct ChatTurn:Identifiable {
     var photoCount=0
     var images:[Data]=[]
     var details:[String]=[]
+    var proposed:[String]=[]
 }
 
 struct AssistantContext {
     let date:String
     let revision:Int
-    let aliases:[String:String]
+    let tree: TaskTree
+    private let available: [Todo]
+    private let keys: [String:String]
+    private(set) var aliases: [String:String]
+    private let planned: Set<String>
     let json:String
     let runID:String?
     let phase:Phase
     let status:String
-    init(_ state: Snapshot,now:Date=Date()) throws {
+    init(_ state: Snapshot,now:Date=Date(),view:String?=nil,referenceDate:Date?=nil) throws {
         date=now.dayKey
         revision=state.revision
         runID=state.timer.runId
         phase=state.timer.phase
         status=state.timer.status
         let active = state.tasks.filter { !$0.stored }
-        let tasks = active.prefix(500)
-        let alias=Dictionary(uniqueKeysWithValues:tasks.enumerated().map{($0.element.id,"t\($0.offset+1)")})
-        aliases=Dictionary(uniqueKeysWithValues:alias.map{($0.value,$0.key)})
-        let today=state.day(now)
-        let daily=Set((today.planned ?? []).compactMap(\.id))
-        let records:[[String:Any]]=tasks.map{ task in
-            var item:[String:Any]=["id":alias[task.id]!,"name":task.name,"target":task.target,
-                                   "done":task.done,"today":daily.contains(task.id),"archived":task.stored]
-            if let id=task.parentId,let parent=alias[id] {item["parent"]=parent}
-            return item
+        tree = TaskTree(state.tasks)
+        available = active
+        let alias = Dictionary(uniqueKeysWithValues: active.enumerated().map { ($1.id, "t\($0+1)") })
+        keys = alias
+        let today = state.day(now)
+        let daily = Set((today.planned ?? []).compactMap(\.id))
+        planned = daily
+        let priority = [state.timer.owner?.id,state.selectedId].compactMap { $0 }
+        var seen = Set<String>()
+        var tasks = [Todo]()
+        let index = tree
+        for id in priority.flatMap({ index.path($0).reversed() }) + active.map(\.id) {
+            if tasks.count == 500 { break }
+            if seen.insert(id).inserted, let task = index.tasks[id], !task.stored { tasks.append(task) }
         }
+        aliases = Dictionary(uniqueKeysWithValues: tasks.map { (alias[$0.id]!, $0.id) })
+        let records = tasks.map { Self.record($0, keys: alias, planned: daily) }
         let s=state.settings
         var value:[String:Any]=[
             "date":date,"time":now.clock,"phase":state.timer.phase.rawValue,"status":state.timer.status,
@@ -124,9 +141,45 @@ struct AssistantContext {
             "tasks":records,"fullList":active.count == tasks.count,"remaining":state.timer.display(now)
         ]
         value["events"]=(today.events ?? []).map{["time":$0.time,"title":$0.title]}
+        value["view"] = view
+        value["referenceDate"] = referenceDate?.dayKey
+        if let id = state.timer.owner?.id, let key = alias[id] { value["currentTask"] = key }
         if let id=state.selectedId,let key=alias[id] { value["selected"]=key }
         json=String(decoding:try JSONSerialization.data(withJSONObject:value,options:.sortedKeys),as:UTF8.self)
     }
+
+    private static func record(_ task: Todo, keys: [String:String], planned: Set<String>) -> Fields {
+        var row: Fields = ["id":keys[task.id]!, "name":task.name, "target":task.target,
+                           "pomos":task.pomos, "done":task.done, "today":planned.contains(task.id)]
+        if let id = task.parentId, let key = keys[id] { row["parent"] = key }
+        return row
+    }
+
+    mutating func authorize(_ id: String) -> String? {
+        guard let key = keys[id] else { return nil }
+        aliases[key] = id
+        return key
+    }
+
+    mutating func read(_ fields: Fields) throws -> String {
+        if fields.isEmpty { return json }
+        try require(Set(fields.keys).isSubset(of: ["query","offset"]))
+        let query = (fields["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        try require(query.count <= 120)
+        let offset = try integer(fields["offset"] ?? 0, 0...Int.max)
+        let matches = query.isEmpty ? available : available.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        let page = matches.dropFirst(min(offset,matches.count)).prefix(100)
+        var rows = [Fields]()
+        for task in page {
+            aliases[keys[task.id]!] = task.id
+            var row = Self.record(task, keys: keys, planned: planned)
+            row["path"] = String(tree.label(task.id).suffix(400))
+            rows.append(row)
+        }
+        let result: Fields = ["tasks":rows,"total":matches.count,"nextOffset":min(offset,matches.count)+rows.count]
+        return String(decoding: try JSONSerialization.data(withJSONObject:result), as:UTF8.self)
+    }
+
 }
 
 enum AssistantIntent {
@@ -153,7 +206,14 @@ enum AssistantIntent {
 }
 
 struct ToolPlan {
-    let changes:[String:Any]
+    let changes: Fields
+    let edits: EditBatch?
+    let token = UUID().uuidString
+
+    init(batch: EditBatch) throws {
+        edits = batch
+        changes = try batch.fields
+    }
 
     init(calls:[ToolCall],context:AssistantContext,request:String)throws {
         var actions=[[String:Any]]()
@@ -195,10 +255,16 @@ struct ToolPlan {
                 applyNow = applyNow || flag
             }
         }
-        guard actions.count<=100, !actions.isEmpty || !settings.isEmpty || timer != nil else {throw invalid}
+        try require(actions.count <= 100, "共 \(actions.count) 项，请分成每批最多 100 项。")
+        guard !actions.isEmpty || !settings.isEmpty || timer != nil else {throw invalid}
         func includes(_ pattern:String)->Bool {request.range(of:pattern,options:[.regularExpression,.caseInsensitive]) != nil}
         let forbidden=LocalFailure("有一项操作没有得到文字指令的明确授权，整次未执行。请说明要修改的任务或计时操作。")
         guard AssistantIntent(request) != .read else { throw forbidden }
+        if ChapterText.mentions("页码|起始页|改名|重命名|批量修改", in:request) &&
+            !ChapterText.mentions("创建|新建|新增|添加|删除|安排", in:request) {
+            try require(!actions.isEmpty && actions.allSatisfy { $0["op"] as? String == "edit" } &&
+                        settings.isEmpty && timer == nil, "此请求只允许编辑现有任务。")
+        }
         for action in actions {
             guard let name=action["op"] as? String else {throw invalid}
             switch name {
@@ -221,6 +287,16 @@ struct ToolPlan {
                 guard includes("开始|启动|继续|恢复计时|start|resume") else {throw forbidden}
             } else if !includes("暂停|pause") {throw forbidden}
         }
+        if actions.contains(where: { $0["op"] as? String == "edit" }) {
+            try require(settings.isEmpty && timer == nil && !applyNow &&
+                        actions.allSatisfy { $0["op"] as? String == "edit" },
+                        "请单独核对已有任务的修改，再执行新增、删除或计时操作。")
+            let batch = try EditBatch(actions: actions, context: context, request: request)
+            edits = batch
+            changes = try batch.fields
+            return
+        }
+        edits = nil
         changes=["actions":actions,"settings":settings,"timer":timer ?? "none","applyNow":applyNow && context.status != "idle"]
     }
 }
@@ -232,9 +308,10 @@ enum DeepSeek {
     用户说今天复习这些并附目录图时，在同一条消息里结合截图与文字，提取所有清晰可见的章节，保持编号、名称和顺序，按章建父任务、按节建子任务。不要编造看不清的内容。用一次 apply_plan 完成任务和时长，顶层任务 today=true，子项继承今日计划。每个叶子估算 target 个番茄，父项不填 target。若指定可用总时间，要把休息算在预算里。无须先读任务就能新建。识别到截止时间和优先级可体现在标题中。除非要求加日历，不创建日历事件。
     例如复习某章并设置节奏，apply_plan 参数形如 {"settings":{"focus":40,"short":10,"long":20},"actions":[{"op":"add","id":"n1","name":"第三章","today":true},{"op":"add","id":"n2","parent":"n1","name":"3.1 概念","target":1},{"op":"add","id":"n3","parent":"n1","name":"3.2 练习","target":2}]}。
     settings 只填明确要求的字段，focus 专注，short 小休息，long 大休息，rounds 每组轮数，mode 手动 manual、自动休息手动专注 semi、全自动 auto。未提到轮数和模式时不能补填。每组最后一次专注后直接长休。仅明确要求重设本轮时才用 applyNow=true。只有用户明确要启动或暂停才设置 timer。
-    修改已有任务前调用 read_pomodoro 获取当前范围。id 仅使用最新上下文中的 t 编号，新建使用 n1、n2 等唯一编号，按先父后子顺序。fullList 为 false 时只能看到前 500 项，找不到目标时请说明可见范围并询问，不得猜测或重复创建。遇到重名且无法分辨时先问用户。不能凭空猜测 id。删除、归档或完成父任务会作用于整组，仅在明确要求时使用。
+    修改已有任务前调用 read_pomodoro 获取当前范围。id 仅使用最新上下文中的 t 编号，新建使用 n1、n2 等唯一编号，按先父后子顺序。currentTask 是实际计时归属，selected 是下一轮选择。fullList 为 false 时用 query 检索缺失任务，必要时传 offset 翻页，编号在本轮内稳定。遇到重名且无法分辨时先问用户。不能凭空猜测 id。删除、归档或完成父任务会作用于整组，仅在明确要求时使用。
     用户确认上一轮提出的修改时，结合对应消息里的截图核对当前任务，一次提交全部有差异的项。明确区分从截图读出的内容与已有任务的值。只要求描述时只回答，字段相同时无需提交编辑。
     只读请求只允许读取。写入前由应用核对范围并展示待确认内容。不得将建议描述为已执行。
+    编辑已有任务时单独提交 edit 批次，最多100项。页码只传 page，改名传 name，明确要求预计数才传 target。不得夹带其他操作。目录有疑问或重名时先澄清。禁止在未收到应用回执时宣称已执行。
     同一轮对话可以先读状态、再执行一批操作。写工具需一次提交本次所有改动，不分多轮写，不要重复创建。收到工具结果后再用一两句话说明结果，不能假装执行成功。任务和时长明细由应用展示。用户可以点击“撤销本次修改”。
     如果用户询问专注环境，说明应用限制只管理勾选项，通知放行需在系统专注模式中确认，使用统计不读取通知正文。
     """
@@ -254,6 +331,7 @@ enum DeepSeek {
             "id":["type":"string","description":"新建用 n1 等唯一编号，已有任务用 read_pomodoro 的 t 编号。event 不填。"],
             "name":["type":"string","description":"任务名，最多120字符"],
             "parent":["type":["string","null"],"description":"父任务编号，顶层可省略。move 移到顶层必须传 null。"],
+            "page":["type":"integer","minimum":1,"maximum":999999,"description":"edit 仅更新页码时用 page，不传 name"],
             "target":["type":"integer","minimum":0,"maximum":999,"description":"预计番茄数"],
             "today":["type":"boolean","description":"加入今日计划，仅 add 使用"],
             "date":["type":"string","description":"仅 event，YYYY-MM-DD"],
@@ -270,8 +348,11 @@ enum DeepSeek {
             return ["type":"function","function":["name":name,"description":description,"parameters":parameters] as [String:Any]]
         }
         let array=[
-            tool("read_pomodoro","读取当前计时、未归档任务以及今天的日历事件标题和时间。",[:]),
-            tool("apply_plan","一次写入多级任务和计时设置。add 指定 id,name，选填 parent,target,today。edit 指定 id 及 name 或 target。move 指定 id,parent。event 只用 date,title,time,detail。其余操作只需 id。plan 加入今日，unplan 移出。",["actions":actions,"settings":settings,"timer":timer,"applyNow":now]),
+            tool("read_pomodoro","读取当前计时、任务与当天事件。query 按任务名称检索全部未归档任务，offset 从 0 开始。",[
+                "query":["type":"string","maxLength":120],
+                "offset":["type":"integer","minimum":0]
+            ]),
+            tool("apply_plan","一次写入多级任务和计时设置。add 指定 id,name，选填 parent,target,today。edit 指定 id 及 name、page 或 target。move 指定 id,parent。event 只用 date,title,time,detail。其余操作只需 id。plan 加入今日，unplan 移出。",["actions":actions,"settings":settings,"timer":timer,"applyNow":now]),
             tool("configure_cycle","仅修改时长、轮数或运行模式，忽略没提到的键。",["settings":settings,"applyNow":now],["settings"]),
             tool("control_timer","开始、继续或暂停计时。",["timer":timer],["timer"])
         ]

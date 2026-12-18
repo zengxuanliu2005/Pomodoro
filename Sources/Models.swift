@@ -125,6 +125,7 @@ struct Snapshot: Codable {
     struct Receipt: Codable { let added:[String:String]; let changes:[String] }
     var now:Double?
     var assistantReceipt:Receipt?
+    var replayed: Bool?
     var version = 1
     var revision = -1
     var settings = Preferences()
