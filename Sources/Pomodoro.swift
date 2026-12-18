@@ -175,18 +175,16 @@ private struct NavigationRail: View {
                 Button {
                     tab = item
                 } label: {
-                    icon(item.icon, name: item.rawValue, selected: tab == item)
+                    icon(item.icon, selected: tab == item)
                 }
-                .accessibilityLabel(item.rawValue)
+                .modifier(NavigationHint(name: item.rawValue, shortcut: "⌘\(index + 1)", hovered: $hovered))
                 .accessibilityAddTraits(tab == item ? .isSelected : [])
-                .help("\(item.rawValue)   ⌘\(index + 1)")
             }
             Spacer(minLength: 12)
             SettingsLink {
-                icon("gearshape", name: "设置", selected: false)
+                icon("gearshape", selected: false)
             }
-            .accessibilityLabel("设置")
-            .help("设置   ⌘,")
+            .modifier(NavigationHint(name: "设置", shortcut: "⌘,", hovered: $hovered))
         }
         .buttonStyle(.plain)
         .padding(.vertical, 10)
@@ -194,18 +192,49 @@ private struct NavigationRail: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func icon(_ symbol: String, name: String, selected: Bool) -> some View {
-        let highlight = hovered == name ? Color.primary.opacity(0.07) : .clear
-        return Image(systemName: symbol)
+    private func icon(_ symbol: String, selected: Bool) -> some View {
+        Image(systemName: symbol)
             .font(.system(size: 18, weight: selected ? .semibold : .regular))
             .foregroundStyle(selected ? Color.tomato : .secondary)
             .frame(width: 40, height: 40)
-            .background(selected ? Color.tomato.opacity(0.12) : highlight, in: .rect(cornerRadius: 10))
+            .background(selected ? Color.tomato.opacity(0.12) : .clear, in: .rect(cornerRadius: 10))
+            .contentShape(Rectangle())
+    }
+}
+
+private struct NavigationHint: ViewModifier {
+    let name: String
+    let shortcut: String
+    @Binding var hovered: String?
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityLabel(name)
+            .accessibilityHint("快捷键 \(shortcut)")
             .contentShape(Rectangle())
             .onHover { inside in
                 if inside { hovered = name }
                 else if hovered == name { hovered = nil }
             }
+            .background(hovered == name ? Color.primary.opacity(0.06) : .clear, in: .rect(cornerRadius: 10))
+            .overlay(alignment: .leading) {
+                if hovered == name {
+                    HStack(spacing: 10) {
+                        Text(name).fontWeight(.medium)
+                        Text(shortcut).foregroundStyle(.secondary)
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.paper, in: .rect(cornerRadius: 7))
+                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.rule) }
+                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                    .fixedSize()
+                    .offset(x: 54)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .onDisappear { if hovered == name { hovered = nil } }
     }
 }
 
@@ -289,7 +318,7 @@ struct ContentView: View {
     var body:some View {
         HStack(spacing: 0) {
             if showNavigation && !store.immersive {
-                NavigationRail(tab: $tab)
+                NavigationRail(tab: $tab).zIndex(1)
                 Divider()
             }
             VStack(spacing:0) {
