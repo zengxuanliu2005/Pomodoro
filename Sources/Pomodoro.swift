@@ -263,7 +263,7 @@ struct ContentView: View {
                         .padding(.horizontal, 16).frame(height: 44)
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain).help("设置   ⌘,")
-            }.navigationSplitViewColumnWidth(min: 124, ideal: 136, max: 144)
+            }.navigationSplitViewColumnWidth(min: 156, ideal: 156, max: 164)
         } detail:{
             VStack(spacing:0) {
                 if !store.connected {
