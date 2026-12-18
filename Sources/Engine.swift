@@ -88,20 +88,32 @@ actor Engine {
                 guard let last=undo,last.token==token,last.revision==doc.state.revision else {
                     throw LocalFailure("已有新进度或应用已经重启，不能撤销这批操作。")
                 }
-                let t=last.before.state.timer
+                let oldTimer = last.before.state.timer
+                let currentTimer = doc.state.timer
+                if oldTimer.status != currentTimer.status {
+                    // A pause/resume reversal takes effect now, never retroactively.
+                    try next.apply(currentTimer.active ? "pause" : "start", at: now)
+                    return try commit(next, now: now)
+                }
+                let t=oldTimer
                 try require(!t.active || (t.deadline ?? 0)>now,"原计时已到点，不能撤销。")
                 return try commit(last.before,now:now)
             }
             let receipt=try next.applyPlan(a,now:now)
-            let settings=(a["plan"] as? Fields)?["settings"] as? Fields ?? [:]
-            if receipt.changes.isEmpty && settings.isEmpty {
+            if receipt.changes.isEmpty && next.state.settings == doc.state.settings && next.state.timer == doc.state.timer {
                 var result=current(now)
                 result.assistantReceipt=receipt
                 return result
             }
             let previous=doc
             var result=try commit(next,now:now)
-            undo=(token,result.revision,previous)
+            let plan = a["plan"] as? Fields ?? [:]
+            let timerOnly = (plan["actions"] as? [Fields] ?? []).isEmpty &&
+                (plan["settings"] as? Fields ?? [:]).isEmpty
+            if plan["applyNow"] as? Bool != true &&
+                (previous.state.timer.status == next.state.timer.status || timerOnly) {
+                undo=(token,result.revision,previous)
+            }
             result.assistantReceipt=receipt
             return result
         }

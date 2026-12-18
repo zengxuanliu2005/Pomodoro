@@ -306,10 +306,21 @@ struct ContentView: View {
     @EnvironmentObject var focus:FocusManager
     @Binding var tab: Destination
     @State private var showNavigation = true
+    @State private var weekly = true
+    @StateObject private var taskWorkspace = TaskWorkspace()
     @State private var date = Date()
     @Environment(\.openSettings) private var openSettings
     @AppStorage("assistantPreferencesTab") private var assistantPreferencesTab = false
     @AppStorage("assistantSidebar") private var sidebar = false
+    @ViewBuilder private var destination: some View {
+        switch tab {
+        case .home: HomeView { date = Date(); tab = .calendar }
+        case .calendar: CalendarView(date:$date)
+        case .report: ReportView(date:$date,weekly:$weekly){ date=$0;tab = .calendar }
+        case .focus: EnvironmentView()
+        }
+    }
+
     var body:some View {
         HStack(spacing: 0) {
             if showNavigation && !store.immersive {
@@ -328,14 +339,8 @@ struct ContentView: View {
                     HStack {Text(issue).font(.callout).lineLimit(3); Spacer();Button("知道了"){focus.warning=nil}}
                         .padding(10).background(Color.orange.opacity(0.1))
                 }
-                Group {
-                    switch tab {
-                    case .home: HomeView { date = Date(); tab = .calendar }
-                    case .calendar: CalendarView(date:$date)
-                    case .report: ReportView(date:$date){ date=$0;tab = .calendar }
-                    case .focus: EnvironmentView()
-                    }
-                }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                destination
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
                  .disabled(!store.connected && tab != .focus)
             }
             .background(Color(nsColor:.windowBackgroundColor))
@@ -388,6 +393,7 @@ struct ContentView: View {
                 }
             }
         }
+        .environmentObject(taskWorkspace)
         .modifier(AssistantPresentation(chat: store.assistant))
         .tint(.tomato)
         .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in

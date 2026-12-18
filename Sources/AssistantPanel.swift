@@ -154,6 +154,16 @@ private struct AssistantPanel: View {
                 Label("\(turn.photoCount) 张截图",systemImage:"photo").font(.caption).foregroundStyle(.secondary)
             }
             Text(turn.text).textSelection(.enabled).fixedSize(horizontal:false,vertical:true).lineSpacing(3)
+            if let pending = chat.proposal, pending.id == turn.id {
+                Divider()
+                ForEach(Array(pending.lines.enumerated()), id: \.offset) { _, line in
+                    Text(line).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("取消") { chat.discardProposal() }
+                    Button("确认修改") { chat.confirm(store) }.buttonStyle(.borderedProminent)
+                }.disabled(chat.busy)
+            }
             if !turn.details.isEmpty {
                 Divider()
                 Label("已应用",systemImage:"checkmark.circle.fill").foregroundStyle(Color.leaf).font(.callout.bold())
@@ -162,7 +172,7 @@ private struct AssistantPanel: View {
                 }
                 if let undo=chat.undo,undo.associated==turn.id {
                     if store.state.revision==undo.revision {
-                        Button("撤销本次修改"){chat.undoLast(store)}.disabled(chat.busy).buttonStyle(.link)
+                        Button(undo.label){chat.undoLast(store)}.disabled(chat.busy).buttonStyle(.link)
                     } else {
                         Text("后续进度已更新，无法撤销整批。").font(.caption).foregroundStyle(.secondary)
                     }

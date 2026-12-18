@@ -129,6 +129,29 @@ struct AssistantContext {
     }
 }
 
+enum AssistantIntent {
+    case read, review, write
+
+    init(_ text: String) {
+        let compact = text.lowercased().filter { !$0.isWhitespace }
+        func matches(_ pattern: String) -> Bool {
+            compact.range(of: pattern, options: .regularExpression) != nil
+        }
+        if matches("不要|先别|暂不|暂时不|别动|不许|禁止|不用|无需|不(改|修|动|执行|写|新增|创建|保存|删|调|操作|提交|更新|归档|勾|启动|暂停|应用)|等我|确认后|先(看|列|说|给|核|对|比|检查|描述|展示|预览)|仅供|只(读|看|问|核|比|对|列|给|要建议|需|描述|做描述|解释|讨论|展示|分析|检查|预览)|有什么|有哪些|多少|能否|如何|怎么|[?？]|donot|don't|readonly|preview|compareonly|withoutchanging") {
+            self = .read
+        } else if matches("修改|改成|改为|改名|重命名|更新|调整|设置|设为|调为|调到|改到|新建|创建|新增|添加|加入|移出|移除|安排|拆成|拆分|启动|开始|继续|暂停|恢复|删除|删掉|归档|标记|勾选|移动|应用|执行|rename|change|update|create|add|pause|start|resume|set") {
+            self = .write
+        } else {
+            self = .review
+        }
+    }
+
+    static func confirms(_ text: String) -> Bool {
+        let reply = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return ["是","是的","好的","好","确认","确认修改","确认应用","应用","执行","就这样","按这个改","是的，暂时没有其他改动","yes","ok"].contains(reply.lowercased())
+    }
+}
+
 struct ToolPlan {
     let changes:[String:Any]
 
@@ -175,7 +198,7 @@ struct ToolPlan {
         guard actions.count<=100, !actions.isEmpty || !settings.isEmpty || timer != nil else {throw invalid}
         func includes(_ pattern:String)->Bool {request.range(of:pattern,options:[.regularExpression,.caseInsensitive]) != nil}
         let forbidden=LocalFailure("有一项操作没有得到文字指令的明确授权，整次未执行。请说明要修改的任务或计时操作。")
-        if includes("不修改任务([。！.!，,]|$)|只(做)?描述[这图]|不要(改|执行|操作|创建|添加|写入|动)|只(问|解释|给建议|讨论|看看)|先别(改|操作|执行)|do not (apply|change|modify)") {throw forbidden}
+        guard AssistantIntent(request) != .read else { throw forbidden }
         for action in actions {
             guard let name=action["op"] as? String else {throw invalid}
             switch name {
@@ -211,10 +234,11 @@ enum DeepSeek {
     settings 只填明确要求的字段，focus 专注，short 小休息，long 大休息，rounds 每组轮数，mode 手动 manual、自动休息手动专注 semi、全自动 auto。未提到轮数和模式时不能补填。每组最后一次专注后直接长休。仅明确要求重设本轮时才用 applyNow=true。只有用户明确要启动或暂停才设置 timer。
     修改已有任务前调用 read_pomodoro 获取当前范围。id 仅使用最新上下文中的 t 编号，新建使用 n1、n2 等唯一编号，按先父后子顺序。fullList 为 false 时只能看到前 500 项，找不到目标时请说明可见范围并询问，不得猜测或重复创建。遇到重名且无法分辨时先问用户。不能凭空猜测 id。删除、归档或完成父任务会作用于整组，仅在明确要求时使用。
     用户确认上一轮提出的修改时，结合对应消息里的截图核对当前任务，一次提交全部有差异的项。明确区分从截图读出的内容与已有任务的值。只要求描述时只回答，字段相同时无需提交编辑。
+    只读请求只允许读取。写入前由应用核对范围并展示待确认内容。不得将建议描述为已执行。
     同一轮对话可以先读状态、再执行一批操作。写工具需一次提交本次所有改动，不分多轮写，不要重复创建。收到工具结果后再用一两句话说明结果，不能假装执行成功。任务和时长明细由应用展示。用户可以点击“撤销本次修改”。
     如果用户询问专注环境，说明应用限制只管理勾选项，通知放行需在系统专注模式中确认，使用统计不读取通知正文。
     """
-    static var definitions:Data {
+    static func definitions(readOnly: Bool) -> Data {
         let settings:[String:Any]=[
             "type":"object","additionalProperties":false,
             "properties":[
@@ -251,7 +275,7 @@ enum DeepSeek {
             tool("configure_cycle","仅修改时长、轮数或运行模式，忽略没提到的键。",["settings":settings,"applyNow":now],["settings"]),
             tool("control_timer","开始、继续或暂停计时。",["timer":timer],["timer"])
         ]
-        return (try? JSONSerialization.data(withJSONObject:array)) ?? Data()
+        return (try? JSONSerialization.data(withJSONObject:readOnly ? Array(array.prefix(1)) : array)) ?? Data()
     }
     static func conversation(key:String,context:AssistantContext,turns:[ChatTurn],text:String,photos:[AssistantPhoto],
                              testingProtocol:URLProtocol.Type?=nil)throws->DeepSeekSession {
@@ -267,7 +291,7 @@ enum DeepSeek {
         }
         let requestContext = "\n本机日期 \(context.date)。需要现有清单、设置或日程时调用 read_pomodoro。"
         return try DeepSeekSession(key:key,system:system+requestContext,history:history,text:text,
-                            photos:photos.map(\.jpeg),definitions:definitions,testingProtocol:testingProtocol)
+                            photos:photos.map(\.jpeg),definitions:definitions(readOnly: AssistantIntent(text) == .read),testingProtocol:testingProtocol)
     }
     static func message(_ error:Error)->String {
         if let known=error as? LocalFailure {return known.localizedDescription}

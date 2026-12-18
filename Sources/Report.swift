@@ -22,8 +22,8 @@ struct Summary {
 struct ReportView: View {
     @EnvironmentObject var store:Store
     @Binding var date:Date
+    @Binding var weekly:Bool
     var onSelect:(Date)->Void
-    @State private var weekly=true
     @State private var hovering:String?
     var body:some View {
         ScrollView {

@@ -25,6 +25,7 @@ extension Document {
             }
             return id
         }
+        var edited: [String: Fields] = [:]
         for item in actions {
             guard let op=item["op"] as? String else {throw LocalFailure("缺少操作类型。")}
             func check(_ fields:Set<String>)throws {
@@ -62,9 +63,21 @@ extension Document {
                 try require(item["name"] != nil || item["target"] != nil)
                 let title=try nameOf(item["name"] ?? task.name)
                 let target=try integer(item["target"] ?? task.target,0...999)
+                if item["name"] != nil {
+                    if let prior = edited[id]?["name"] as? String, prior != title {
+                        throw LocalFailure("「\(task.name)」有两个不同的新名称，请确认后重试。")
+                    }
+                    edited[id, default: [:]]["name"] = title
+                }
+                if item["target"] != nil {
+                    if let prior = edited[id]?["target"] as? Int, prior != target {
+                        throw LocalFailure("「\(task.name)」的预计番茄数有冲突，请确认后重试。")
+                    }
+                    edited[id, default: [:]]["target"] = target
+                }
                 guard title != task.name || target != task.target else {continue}
                 try apply("edit",["id":id,"name":title,"target":target],at:now)
-                changes.append("修改 · "+task.name+(title==task.name ? "":" → "+title)+(target==task.target ? "" : "（预计 \(task.target) → \(target) 个）"))
+                changes.append("修改 · "+tree.label(id)+(title==task.name ? "":" → "+title)+(target==task.target ? "" : "（预计 \(task.target) → \(target) 个）"))
             case "move":
                 try check(["id","parent"])
                 try require(item.keys.contains("parent"))
@@ -81,7 +94,7 @@ extension Document {
                 case "complete","reopen":try apply("done",["id":id,"done":op=="complete"],at:now)
                 default:try apply(op,["id":id],at:now)
                 }
-                changes.append(label+" · "+task.name)
+                changes.append(label+" · "+tree.label(id))
             }
         }
         if timer != "none" {

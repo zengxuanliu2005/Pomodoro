@@ -22,11 +22,35 @@ struct Choice:Identifiable {
               secondaryButton:.cancel(Text("取消")))
     }
 }
+@MainActor final class TaskWorkspace: ObservableObject {
+    @Published var scope = ListScope.all
+    @Published var drafts: [ListScope: String] = [:]
+    var draft: String {
+        get { drafts[scope, default: ""] }
+        set { drafts[scope] = newValue }
+    }
+    private var anchors: [ListScope: String] = [:]
+    private var positions: [ListScope: Int] = [:]
+
+    func remember(_ id: String?, rows: [TreeRow], in scope: ListScope) {
+        guard let id, let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        anchors[scope] = id
+        positions[scope] = index
+    }
+
+    func anchor(in scope: ListScope, rows: [TreeRow]) -> String? {
+        guard let id = anchors[scope], !rows.isEmpty else { return nil }
+        if rows.contains(where: { $0.id == id }) { return id }
+        return rows[min(positions[scope] ?? 0, rows.count - 1)].id
+    }
+}
+
 struct TaskList:View {
     @EnvironmentObject var store:Store
     @EnvironmentObject var focus:FocusManager
-    @State private var scope = ListScope.all
-    @State private var name=""
+    @EnvironmentObject private var workspace: TaskWorkspace
+    @State private var visibleID: String?
+    private var scope: ListScope { workspace.scope }
     @State private var dialog:SheetEdit?
     @State private var confirm:Choice?
     @State private var highlight:String?
@@ -46,7 +70,7 @@ struct TaskList:View {
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .padding(.horizontal,8).padding(.vertical,4).background(.secondary.opacity(0.08),in:Capsule())
                     Spacer()
-                    Picker("任务筛选",selection:$scope){
+                    Picker("任务筛选",selection:$workspace.scope){
                         ForEach(ListScope.allCases,id:\.self){Text($0.rawValue).tag($0)}
                     }.labelsHidden().pickerStyle(.menu).fixedSize()
                     Menu {
@@ -63,7 +87,7 @@ struct TaskList:View {
                 }
                 if !archived {
                     HStack {
-                        TextField(scope == .planned ? "添加今日任务…":"添加新任务…",text:$name)
+                        TextField(scope == .planned ? "添加今日任务…":"添加新任务…",text:$workspace.draft)
                             .textFieldStyle(.plain).focused($adding).onSubmit(add).font(.system(size:14))
                         Button(action:add) {
                             Image(systemName:"plus").font(.system(size:15,weight:.semibold)).frame(width:29,height:29)
@@ -87,8 +111,16 @@ struct TaskList:View {
                                 ForEach(rows){row in
                                     taskRow(row,tree:tree,state:state).id(row.id)
                                 }
-                            }
-                        }.onChange(of:highlight){_,id in
+                            }.scrollTargetLayout()
+                        }
+                        .scrollPosition(id: $visibleID, anchor: .top)
+                        .onChange(of: scope, initial: true) { _, active in
+                            visibleID = workspace.anchor(in: active, rows: rows)
+                        }
+                        .onChange(of: visibleID) { _, id in
+                            workspace.remember(id, rows: rows, in: scope)
+                        }
+                        .onChange(of:highlight){_,id in
                             if let id { withAnimation { proxy.scrollTo(id,anchor:.center) };highlight=nil }
                         }
                     }
@@ -97,19 +129,21 @@ struct TaskList:View {
         }
         .sheet(item:$dialog){ d in
             TaskSheet(kind:d.kind,initial:store.state,today:scope == .planned){ newID in
-                if scope == .archive {scope = .all}
+                if scope == .archive {workspace.scope = .all}
                 highlight=newID
             }
         }
         .alert(item:$confirm){ $0.alert }
     }
     func add(){
-        let value=name.trimmingCharacters(in:.whitespacesAndNewlines)
+        let destination = scope
+        let previous = workspace.drafts[destination, default: ""]
+        let value=previous.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !value.isEmpty else {adding=true;return}
-        let previous = name
         Task {
-            if await store.perform("add",["items":[["name":value]],"today":scope == .planned]){
-                if name == previous {name=""}
+            if await store.perform("add",["items":[["name":value]],"today":destination == .planned]){
+                if workspace.drafts[destination] == previous { workspace.drafts[destination] = "" }
+                guard scope == destination else { return }
                 adding=true
                 highlight=store.state.tasks.last?.id
             }

@@ -112,6 +112,7 @@ struct NativeTests {
         precondition(results.count(unknown)==nil)
         print("统计差额、未知应用和异常报表验证通过。")
         try await verifyAssistant()
+        try await verifyAssistantSafety(in:folder)
         try await stressEngine(in:folder)
         try await verifyEngine(in:folder)
     }

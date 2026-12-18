@@ -26,6 +26,7 @@ Sources/Shortcuts.swift
 Sources/TaskActions.swift
 Sources/Tasks.swift
 TESTING.md
+Tests/AssistantSafetyTests.swift
 Tests/EngineTests.swift
 Tests/NativeTests.swift
 Tests/StressTests.swift
