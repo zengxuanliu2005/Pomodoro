@@ -95,6 +95,7 @@ private func rejectPlan(_ work: () throws -> Void) throws {
     let partial = try disputed.resolve()
     try require(partial.batch?.rows.count == 3)
     func alias(_ id: String) -> String { context.aliases.first { $0.value == id }!.key }
+    try verifyEditInstructions(context)
     let a = alias("课程甲6.1")
     let targetChange = try EditBatch(actions:[["op":"edit","id":a,"target":8]],context:context,request:"更新课程甲的预计番茄数")
     var targetState = initial
@@ -267,4 +268,54 @@ private func rejectPlan(_ work: () throws -> Void) throws {
     try require(chat.proposal == nil && store.state.revision == version)
     await store.stop()
     print("真实图像 → 差异 → 排除 6.3 → 确认 → 折叠 → 撤回 → 追问原图 → 重复核对通过。")
+}
+
+
+private func verifyEditInstructions(_ context: AssistantContext) throws {
+    func key(_ suffix: String) -> String {
+        context.aliases.first { $0.value == "课程甲" + suffix }!.key
+    }
+    let pages = "只改课程甲的页码：6.1 第3页，6.2 第20页，不要改其他内容。"
+    try require(AssistantIntent(pages) == .write)
+    for read in ["不要改其他内容", "不要改页码，也不要修改其他内容。", "先核对章节，不要改其他内容。",
+                 "等我确认后才改，其他内容不要动", "不要改任务", "其他都不要修改。"] {
+        try require(AssistantIntent(read) == .read, read)
+    }
+    let pageActions: [Fields] = [["op":"edit","id":key("6.1"),"page":3],["op":"edit","id":key("6.2"),"page":20]]
+    func plan(_ actions:[Fields], _ text:String) throws -> ToolPlan {
+        let data = try JSONSerialization.data(withJSONObject:["actions":actions])
+        return try ToolPlan(calls:[ToolCall("test","apply_plan",String(decoding:data,as:UTF8.self))],context:context,request:text)
+    }
+    let edited = try plan(pageActions,pages)
+    try require(edited.edits?.rows.count == 2)
+    try rejectPlan { _ = try plan([["op":"add","name":"越权","id":"n1"]],pages) }
+    try rejectPlan { _ = try plan([["op":"edit","id":key("6.1"),"target":2]],pages) }
+
+    let instruction = "修改课程甲的两个任务。6.2 只调预计数为7，6.3 只改标题为「成像自测」。"
+    let count: Fields = ["op":"edit","id":key("6.2"),"target":7]
+    let title: Fields = ["op":"edit","id":key("6.3"),"name":"成像自测"]
+    for partial in [[count],[title],[count,title]] {
+        let edits = try plan(partial,instruction).edits!
+        try require(edits.rows.count == 2)
+        try require(edits.rows.contains { $0.id == "课程甲6.2" && $0.target == 7 && $0.name == nil })
+        try require(edits.rows.contains { $0.id == "课程甲6.3" && $0.target == nil && $0.name == "成像自测" })
+    }
+    try rejectPlan { _ = try plan([count],instruction.replacingOccurrences(of:"课程甲",with:"")) }
+    try rejectPlan { _ = try plan([["op":"edit","id":key("6.2"),"target":5]],instruction) }
+    try rejectPlan { _ = try plan([count],"课程甲 6.2 和 6.3 批量修改预计数和标题") }
+    func cell(_ text:String,_ x:Double,_ y:Double) -> DirectoryScan.Line {
+        .init(text:text,image:1,box:CGRect(x:x,y:y,width:0.2,height:0.05),confidence:1)
+    }
+    let scan = DirectoryScan(lines:[cell("节号",0,0),cell("新标题",0.35,0),cell("预计数",0.7,0),
+                                    cell("6.1",0,0.2),cell("光路练习",0.35,0.2),cell("3",0.7,0.2),
+                                    cell("6.2",0,0.4),cell("6.2 反射练习",0.35,0.4)])
+    var table = context
+    table.titleColumn = scan.titleColumn
+    let request = "按图批量改名，把课程甲的标题完整替换成图里的新标题列，只改标题。"
+    let actions: [Fields] = [["op":"edit","id":key("6.1"),"name":"6.1 光路练习"],
+                             ["op":"edit","id":key("6.2"),"name":"6.2 反射练习"]]
+    let batch = try EditBatch(actions:actions,context:table,request:request)
+    try require(batch.rows.map(\.name) == ["光路练习","6.2 反射练习"])
+    try rejectPlan { _ = try EditBatch(actions:[["op":"edit","id":key("6.2"),"name":"错误"]],context:table,request:request) }
+    print("限定范围否定句、混合修改漏项与冲突、表格标题列编号保留和去重通过。")
 }

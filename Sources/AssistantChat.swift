@@ -227,7 +227,9 @@ import PlanTransport
                 do {
                     let scan = attachments.isEmpty ? nil : try? await DirectoryScan.recognize(attachments)
                     try Task.checkCancellation()
-                    try await run(session,context:ctx,text:text,store:store,requestKey:requestKey)
+                    var context = ctx
+                    context.titleColumn = (attachments.isEmpty ? recentScan : scan)?.titleColumn ?? [:]
+                    try await run(session,context:context,text:text,store:store,requestKey:requestKey)
                     if !attachments.isEmpty { recentScan = scan }
                     retainAttachments(attachments, for: outgoing.id)
                 } catch {

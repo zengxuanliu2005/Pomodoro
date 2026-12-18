@@ -17,6 +17,7 @@ struct DirectoryScan: Sendable {
     }
 
     var entries = [Entry]()
+    var titleColumn = [String: Set<String>]()
     var unreadable = Set<String>()
 
     static func recognize(_ photos: [AssistantPhoto]) async throws -> Self {
@@ -61,6 +62,7 @@ struct DirectoryScan: Sendable {
                     }
                     let part = Self(lines:lines)
                     combined.entries += part.entries
+                    combined.titleColumn.merge(part.titleColumn) { $0.union($1) }
                     combined.unreadable.formUnion(part.unreadable)
                     if y+height == image.height { break }
                     top += height - 160
@@ -87,7 +89,28 @@ struct DirectoryScan: Sendable {
                 bands.append([line])
             }
         }
+        // Use distinct header and cell positions, so a number inside the title
+        // cell remains part of that title. Ignore merged or ambiguous cells.
+        var columns: (section: CGRect, title: CGRect)?
+        var image: Int?
         for band in bands {
+            if image != band.first?.image {
+                columns = nil
+                image = band.first?.image
+            }
+            if let number = band.first(where: { ["节号","小节号","编号","章节号","序号"].contains($0.text) }),
+               let title = band.first(where: { ["新标题","新名称","新任务名","新节名"].contains($0.text) }),
+               !number.box.intersects(title.box) {
+                columns = (number.box,title.box)
+            } else if let columns {
+                let keys = band.filter { $0.box.minX < columns.section.maxX && $0.box.maxX > columns.section.minX }
+                let cells = band.filter { $0.box.minX < columns.title.maxX && $0.box.maxX > columns.title.minX }
+                if keys.count == 1, cells.count == 1, keys[0].box != cells[0].box,
+                   let key = ChapterText.section(keys[0].text), key == keys[0].text,
+                   min(keys[0].confidence,cells[0].confidence) >= 0.45 {
+                    titleColumn[key,default:[]].insert(cells[0].text.trimmingCharacters(in:.whitespacesAndNewlines))
+                }
+            }
             var fragments = [Line]()
             func flush() {
                 guard let first = fragments.first else { return }
@@ -128,7 +151,7 @@ struct DirectoryReview {
     var skipUnclear = false
 
     static func relevant(_ text: String) -> Bool {
-        if ChapterText.mentions("新建|创建|添加|新增|安排|拆分|只描述|描述这|翻译|改名|重命名|修改标题|修改预计|改成.+个番茄", in: text) { return false }
+        if ChapterText.mentions("新建|创建|添加|新增|安排|拆分|只描述|描述这|翻译|改名|重命名|修改标题|新标题列|新名称列|修改预计|改成.+个番茄", in: text) { return false }
         return ChapterText.mentions("页码|起始页|目录|差异|对比|核对|按图|截图|图片|改动|调整|变化|更改|更新", in: text)
     }
 

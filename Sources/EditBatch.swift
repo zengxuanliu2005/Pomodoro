@@ -47,6 +47,62 @@ enum ChapterText {
     static let pageRegex = try! NSRegularExpression(pattern: pagePattern)
 }
 
+// Only literal, section-specific assignments can fill a missing model field.
+// Relative changes, lists of values and unclear task references stay with the model.
+private struct ExplicitAssignments {
+    struct Values {
+        var name: String?
+        var target: Int?
+    }
+    var sections = [String:Values]()
+
+    init(_ request: String) throws {
+        let separators = CharacterSet(charactersIn: "，,；;。\n")
+        for clause in request.components(separatedBy: separators) {
+            let numbers = ChapterText.sections(clause)
+            guard numbers.count == 1, let number = numbers.first,
+                  let end = clause.range(of: number)?.upperBound else { continue }
+            let text = clause[end...].trimmingCharacters(in: .whitespaces)
+            if let match = text.firstMatch(of: #/^(?:的)?(?:只|仅)?(?:调|改|修改|调整|设置)?(?:预计番茄数|预计数|番茄数|预估数)\s*(?:为|改成|改为|调为|设为|设置为|调整为|到|[:：])\s*([0-9]{1,3})\s*(?:个番茄|个)?$/#),
+               let count = Int(match.1) {
+                if let old = sections[number]?.target, old != count {
+                    throw LocalFailure("\(number) 的预计数有冲突。")
+                }
+                sections[number, default:Values()].target = count
+            }
+            if let match = text.firstMatch(of: #/^(?:的)?(?:只|仅)?(?:改|修改|设置)?(?:完整)?(?:新标题|标题|名称|新名称|名|节名)\s*(?:改为|改成|为|设为|[:：])\s*[「“"]([^」”"]+)[」”"]$/#) {
+                let title = try nameOf(String(match.1))
+                if let old = sections[number]?.name, old != title {
+                    throw LocalFailure("\(number) 的标题有冲突。")
+                }
+                sections[number, default:Values()].name = title
+            }
+        }
+    }
+
+    func complete(_ actions: [Fields], context: AssistantContext, roots: Set<String>) throws -> [Fields] {
+        guard !sections.isEmpty else { return actions }
+        var result = actions
+        let tree = context.tree
+        let keys = Dictionary(uniqueKeysWithValues: context.aliases.map { ($1,$0) })
+        var seen = Set<String>()
+        for id in tree.order {
+            guard let task = tree.tasks[id], !task.stored, let section = ChapterText.section(task.name),
+                  let values = sections[section], roots.isEmpty || !roots.isDisjoint(with: tree.path(id)) else { continue }
+            try require(seen.insert(section).inserted, "\(section) 有同名小节，请先指定课程。")
+            guard let key = keys[id] else { throw LocalFailure("请先核对 \(section) 所在的课程。") }
+            // A second action for an existing ID is merged and checked by EditBatch.
+            var field: Fields = ["op":"edit","id":key]
+            field["name"] = values.name
+            field["target"] = values.target
+            result.append(field)
+        }
+        let missing = Set(sections.keys).subtracting(seen)
+        try require(missing.isEmpty, "没有找到 \(missing.sorted().joined(separator:"、"))，本批未执行。")
+        return result
+    }
+}
+
 struct EditBatch: Codable {
     struct Change: Codable {
         let id: String
@@ -86,9 +142,13 @@ struct EditBatch: Codable {
         })
         let chapter = ChapterText.chapter(request)
         let requestedSections = Set(ChapterText.sections(request))
+        let assignments = try ExplicitAssignments(request)
+        let completed = try assignments.complete(actions, context: context, roots: namedRoots)
+        let fromTitleColumn = ChapterText.mentions("新标题列|新名称列|新任务名列|新节名列", in: request) &&
+            !ChapterText.mentions("保留.{0,5}(节号|编号)|加上.{0,5}(节号|编号)", in:request)
         var grouped = [String: Fields]()
         var order = [String]()
-        for action in actions {
+        for action in completed {
             guard action["op"] as? String == "edit", let key = action["id"] as? String,
                   let id = context.aliases[key], let task = tree.tasks[id], !task.stored,
                   Set(action.keys).isSubset(of: ["id","op","name","target","page"]),
@@ -101,11 +161,19 @@ struct EditBatch: Codable {
             }
             if !requestedSections.isEmpty, let section = ChapterText.section(task.name) {
                 try require(requestedSections.contains(section), "「\(task.name)」不在指定的小节内。")
+            } else if !assignments.sections.isEmpty && ChapterText.section(task.name) == nil {
+                throw LocalFailure("「\(task.name)」缺少可核对的节号。")
             }
             if let chapter {
                 let number = ChapterText.section(task.name)?.components(separatedBy: ".").first
                     ?? path.compactMap { tree.tasks[$0].flatMap { ChapterText.chapter($0.name) } }.first
                 try require(number == chapter, "「\(tree.label(id))」不在指定章节内。")
+            }
+            if assignments.sections.count > 1, let section = ChapterText.section(task.name),
+               let required = assignments.sections[section] {
+                try require(required.name != nil || (action["name"] == nil && action["page"] == nil),
+                            "\(section) 仅要求修改预计数。")
+                try require(required.target != nil || action["target"] == nil, "\(section) 仅要求修改标题。")
             }
             if grouped[id] == nil { order.append(id) }
             if let value = action["target"] {
@@ -124,6 +192,21 @@ struct EditBatch: Codable {
                     name = try ChapterText.replacingPage(task.name, with: integer(value, 1...999999))
                 } else {
                     name = try nameOf(action["name"])
+                    if fromTitleColumn, let section = ChapterText.section(task.name) {
+                        if let titles = context.titleColumn[section] {
+                            guard titles.count == 1, let cell = titles.first else {
+                                throw LocalFailure("\(section) 对应多个新标题，请核对图片。")
+                            }
+                            if name != cell {
+                                let prefix = name.prefix(section.count)
+                                let tail = name.dropFirst(section.count).trimmingCharacters(in:.whitespaces)
+                                try require(prefix == section && tail == cell, "\(section) 的新标题与图片不一致，请核对。")
+                                name = try nameOf(cell)
+                            }
+                        } else if ChapterText.section(name) == section {
+                            throw LocalFailure("无法确认 \(section) 是否属于新标题，请核对该行。")
+                        }
+                    }
                 }
                 if pagesOnly {
                     guard let range = ChapterText.pageDigits(name), let page = Int(name[range]) else {
@@ -139,6 +222,13 @@ struct EditBatch: Codable {
                 grouped[id, default: [:]]["name"] = name
             }
         }
+        if targets && (names || pages) && requestedSections.count > 1 &&
+            !ChapterText.mentions("跳过|排除|除外|保持原样|先不", in:request) {
+            let covered = Set(order.compactMap { tree.tasks[$0].flatMap { ChapterText.section($0.name) } })
+            let missing = requestedSections.subtracting(covered)
+            try require(missing.isEmpty, "提议遗漏了 \(missing.sorted().joined(separator:"、"))，未执行。请补充每一项的要求。")
+        }
+        try require(order.count <= 100, "共 \(order.count) 项，请分成每批最多 100 项。")
         rows = try order.compactMap { id in
             guard let old = tree.tasks[id], let edit = grouped[id] else { return nil }
             let name = edit["name"] as? String

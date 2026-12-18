@@ -102,6 +102,7 @@ struct AssistantContext {
     let date:String
     let revision:Int
     let tree: TaskTree
+    var titleColumn = [String: Set<String>]()
     private let available: [Todo]
     private let keys: [String:String]
     private(set) var aliases: [String:String]
@@ -186,17 +187,30 @@ enum AssistantIntent {
     case read, review, write
 
     init(_ text: String) {
-        let compact = text.lowercased().filter { !$0.isWhitespace }
+        let raw = text.lowercased().filter { !$0.isWhitespace }
+        // Only remove an exclusion referring to the remainder of an explicit edit.
+        // A standalone negative, a negated action, or a request for review still wins.
+        let trimmed = raw.replacingOccurrences(of: Self.remainder, with: "", options: .regularExpression)
+        let limited = trimmed != raw
+        let compact = limited && ChapterText.mentions("改|更新|调整|设为|设置|重命名|替换", in:trimmed) ? trimmed : raw
         func matches(_ pattern: String) -> Bool {
             compact.range(of: pattern, options: .regularExpression) != nil
         }
         if matches("不要|先别|暂不|暂时不|别动|不许|禁止|不用|无需|不(改|修|动|执行|写|新增|创建|保存|删|调|操作|提交|更新|归档|勾|启动|暂停|应用)|等我|确认后|先(看|列|说|给|核|对|比|检查|描述|展示|预览)|仅供|只(读|看|问|核|比|对|列|给|要建议|需|描述|做描述|解释|讨论|展示|分析|检查|预览)|有什么|有哪些|多少|能否|如何|怎么|[?？]|donot|don't|readonly|preview|compareonly|withoutchanging") {
             self = .read
-        } else if matches("修改|改成|改为|改名|重命名|更新|调整|设置|设为|调为|调到|改到|新建|创建|新增|添加|加入|移出|移除|安排|拆成|拆分|启动|开始|继续|暂停|恢复|删除|删掉|归档|标记|勾选|移动|应用|执行|rename|change|update|create|add|pause|start|resume|set") {
+        } else if limited && compact == raw {
+            self = .read
+        } else if matches("修改|只改|仅改|改成|改为|改名|重命名|更新|调整|设置|设为|调为|调到|改到|新建|创建|新增|添加|加入|移出|移除|安排|拆成|拆分|启动|开始|继续|暂停|恢复|删除|删掉|归档|标记|勾选|移动|应用|执行|rename|change|update|create|add|pause|start|resume|set") {
             self = .write
         } else {
             self = .review
         }
+    }
+
+    private static let remainder = #"(?:不要|不用|无需|别|不)(?:再)?(?:修改|更改|改动|改|调整|动|更新)(?:任何)?(?:其他|其它|其余|别的)(?:的)?(?:内容|字段|部分|任务|项目|小节|章节|项)?(?=[，。；,;！!]|$)|(?:其他|其它|其余)(?:内容|字段|部分|任务|项目|小节|章节|项)?(?:都)?(?:不要|不用|无需|别|不)(?:修改|更改|改动|改|调整|动|更新)(?=[，。；,;！!]|$)"#
+
+    static func limitsOtherChanges(_ text: String) -> Bool {
+        ChapterText.mentions(remainder, in: text.filter { !$0.isWhitespace })
     }
 
     static func confirms(_ text: String) -> Bool {
@@ -260,6 +274,10 @@ struct ToolPlan {
         func includes(_ pattern:String)->Bool {request.range(of:pattern,options:[.regularExpression,.caseInsensitive]) != nil}
         let forbidden=LocalFailure("有一项操作没有得到文字指令的明确授权，整次未执行。请说明要修改的任务或计时操作。")
         guard AssistantIntent(request) != .read else { throw forbidden }
+        if AssistantIntent.limitsOtherChanges(request) {
+            try require(!actions.isEmpty && actions.allSatisfy { $0["op"] as? String == "edit" } &&
+                        settings.isEmpty && timer == nil && !applyNow, "限定范围的修改仅允许编辑指定任务。")
+        }
         if ChapterText.mentions("页码|起始页|改名|重命名|批量修改", in:request) &&
             !ChapterText.mentions("创建|新建|新增|添加|删除|安排", in:request) {
             try require(!actions.isEmpty && actions.allSatisfy { $0["op"] as? String == "edit" } &&
@@ -312,6 +330,8 @@ enum DeepSeek {
     用户确认上一轮提出的修改时，结合对应消息里的截图核对当前任务，一次提交全部有差异的项。明确区分从截图读出的内容与已有任务的值。只要求描述时只回答，字段相同时无需提交编辑。
     只读请求只允许读取。写入前由应用核对范围并展示待确认内容。不得将建议描述为已执行。
     编辑已有任务时单独提交 edit 批次，最多100项。页码只传 page，改名传 name，明确要求预计数才传 target。不得夹带其他操作。目录有疑问或重名时先澄清。禁止在未收到应用回执时宣称已执行。
+    “其他内容不要改”只限定本次编辑的范围。对于多项请求，逐项核对小节、字段与新值，尤其注意不同任务可分别修改不同字段。逐项列出的标题或数值必须全部包含在同一批 actions。禁止漏项或把一个任务的要求应用到另一项。只读时只描述现状和建议，不能声称已提交或被系统拒绝。
+    用户要求从表格完整替换标题时，逐字复制新标题单元格。独立的节号列仅用于匹配，禁止把节号、原页码、列名拼入新标题。用户明确要求保留编号时遵循其要求。
     同一轮对话可以先读状态、再执行一批操作。写工具需一次提交本次所有改动，不分多轮写，不要重复创建。收到工具结果后再用一两句话说明结果，不能假装执行成功。任务和时长明细由应用展示。用户可以点击“撤销本次修改”。
     如果用户询问专注环境，说明应用限制只管理勾选项，通知放行需在系统专注模式中确认，使用统计不读取通知正文。
     """
